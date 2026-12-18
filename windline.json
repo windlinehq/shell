@@ -1,0 +1,77 @@
+{
+  "name": "windline-shell",
+  "shortname": "shell",
+  "entry": "src/index.ts",
+  "provides": ["tools@1", "settings@1"],
+  "want": ["agent@1"],
+  "permissions": [
+    "settings.providers.windline-shell.read",
+    "settings.providers.windline-shell.write"
+  ],
+  "config": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "$defs": {
+      "localTarget": {
+        "type": "object",
+        "properties": {
+          "type": { "const": "local" },
+          "shell": { "type": "string", "minLength": 1 }
+        },
+        "required": ["type"],
+        "additionalProperties": false
+      },
+      "sshTarget": {
+        "type": "object",
+        "properties": {
+          "type": { "const": "ssh" },
+          "host": { "type": "string", "minLength": 1 },
+          "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+          "identityFile": { "type": "string", "minLength": 1 },
+          "cwd": { "type": "string", "minLength": 1 }
+        },
+        "required": ["type", "host"],
+        "additionalProperties": false
+      },
+      "commandTarget": {
+        "type": "object",
+        "description": "An argv template containing the literal {command} placeholder. The optional {cwd} placeholder is replaced with the requested working directory.",
+        "properties": {
+          "type": { "const": "command" },
+          "argv": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "cwd": { "type": "string", "minLength": 1 }
+        },
+        "required": ["type", "argv"],
+        "additionalProperties": false
+      },
+      "target": {
+        "oneOf": [
+          { "$ref": "#/$defs/localTarget" },
+          { "$ref": "#/$defs/sshTarget" },
+          { "$ref": "#/$defs/commandTarget" }
+        ]
+      }
+    },
+    "properties": {
+      "targets": {
+        "type": "object",
+        "description": "Named execution targets. Supplying this map replaces the default local target.",
+        "minProperties": 1,
+        "maxProperties": 32,
+        "propertyNames": { "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" },
+        "additionalProperties": { "$ref": "#/$defs/target" }
+      },
+      "defaultTarget": { "type": "string", "minLength": 1, "maxLength": 64 },
+      "yieldMs": { "type": "integer", "minimum": 0, "maximum": 600000 },
+      "timeoutMs": { "type": "integer", "minimum": 0, "maximum": 2147483647, "description": "0 means no command timeout." },
+      "maxOutputBytes": { "type": "integer", "minimum": 1, "maximum": 16777216 },
+      "logRetentionDays": { "type": "integer", "minimum": 0, "maximum": 3650 },
+      "pty": { "type": "boolean" }
+    },
+    "additionalProperties": false
+  }
+}
