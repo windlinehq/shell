@@ -346,6 +346,12 @@ export class ShellSettings {
     if (!validFullConfig(effective)) throw new Error("Invalid Shell settings combination.");
     await this.writeOverrides(next);
     this.overrides = next;
+    if (["defaultTarget", "targets", "yieldMs"].some(key => Object.hasOwn(patch, key))) {
+      // The catalog exposes the configured target names and timing defaults.
+      await this.context.emit("tools@1", "ToolsChanged", {
+        provider: this.context.name, reason: "updated", added: [], removed: [],
+      }, undefined, { editableFields: [] }).catch(() => {});
+    }
   }
 
   private async readOverrides(): Promise<RuntimeOverrides> {

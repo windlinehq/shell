@@ -1,0 +1,200 @@
+import { Database } from "bun:sqlite";
+import { mkdir, readFile, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import type { PluginContext, ToolInvocationRequest, ToolResult } from "@windline/sdk";
+import type { Input, ToolName } from "./catalog.js";
+import { readOutput } from "./output.js";
+import { jobExit, killJob, startJob, writeJob } from "./runner.js";
+import { buildLaunch } from "./targets.js";
+import type { Exit, ShellConfig } from "./types.js";
+
+type Row = {
+  id: string; scope: string; target: string; started: number; cursor: number;
+  background: number; exit: string | null; killed: number; interactive: number;
+};
+type Result = ToolResult & { backgroundJobId?: string };
+const text = (value: string): Result => ({ content: [{ type: "text", text: value }] });
+export function invalid(message: string): Result {
+  return { ...text(message), isError: true, errorCode: "TOOL_INVALID_INPUT" };
+}
+function status(job: Row, exit: Exit | null) {
+  return !exit ? "running" : job.killed ? "killed" : exit.timedOut ? "timed_out" : exit.error ? "lost" : "exited";
+}
+function summary(job: Row, exit: Exit | null) {
+  return `job ${job.id} · ${job.target} · ${status(job, exit)}` +
+    (exit?.code != null ? ` · exit ${exit.code}` : "") +
+    (exit?.signal ? ` · ${exit.signal}` : "") +
+    ` · ${Math.max(0, (exit?.finishedAt ?? Date.now()) - job.started)}ms`;
+}
+
+export class Jobs {
+  private readonly root: string;
+  private readonly timer: ReturnType<typeof setInterval>;
+  private checking?: Promise<void>;
+  private stopped = false;
+  private nextCleanup = 0;
+
+  constructor(private readonly context: PluginContext, private readonly db: Database, private readonly config: () => ShellConfig) {
+    this.root = join(context.dataDir, "jobs");
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS jobs(
+        id TEXT PRIMARY KEY, scope TEXT NOT NULL, target TEXT NOT NULL, started INTEGER NOT NULL,
+        interactive INTEGER NOT NULL, cursor INTEGER DEFAULT 0, killed INTEGER DEFAULT 0,
+        background INTEGER DEFAULT 0, notified INTEGER DEFAULT 0, notify_after INTEGER DEFAULT 0, exit TEXT, cwd TEXT
+      );
+      CREATE INDEX IF NOT EXISTS job_history ON jobs(scope,target,started);
+      CREATE INDEX IF NOT EXISTS pending_jobs ON jobs(background,notified);
+    `);
+    this.timer = setInterval(() => {
+      this.checking ??= this.check().catch(() => {
+        if (!this.stopped) context.log("Shell job reconciliation failed. Will retry.");
+      }).finally(() => { this.checking = undefined; });
+    }, 250);
+    this.timer.unref();
+  }
+
+  async close() {
+    this.stopped = true;
+    clearInterval(this.timer);
+    await this.checking;
+  }
+
+  private async refresh(job: Row): Promise<Exit | null> {
+    if (job.exit) return JSON.parse(job.exit);
+    const dir = join(this.root, job.id);
+    const exit = await jobExit(dir);
+    if (exit) {
+      const cwd = await readFile(join(dir, "cwd"), "utf8").catch(() => "");
+      job.exit = JSON.stringify(exit);
+      this.db.query("UPDATE jobs SET exit=?, cwd=? WHERE id=? AND exit IS NULL")
+        .run(job.exit, cwd.replace(/[\r\n]+$/, "") || null, job.id);
+    }
+    return exit;
+  }
+
+  private async check() {
+    const rows = this.db.query("SELECT * FROM jobs WHERE background=1 AND notified=0").all() as Row[];
+    for (const job of rows) {
+      if (this.stopped) return;
+      const exit = await this.refresh(job);
+      if (!exit || this.stopped) continue;
+      if (!this.context.scopes.providers("agent@1").length) continue;
+      // One process claims delivery at a time, even if a CLI and daemon share the database.
+      const claimed = this.db.query("UPDATE jobs SET notify_after=? WHERE id=? AND notified=0 AND notify_after<=?")
+        .run(Date.now() + 30000, job.id, Date.now());
+      if (!claimed.changes) continue;
+      const result = await this.context.emit("tools@1", "ToolJobFinished", {
+        jobId: job.id, status: status(job, exit), exitCode: exit.code,
+      }, undefined, { editableFields: [] });
+      if (!result.errors.length || result.cancelled) this.db.query("UPDATE jobs SET notified=1 WHERE id=?").run(job.id);
+    }
+    if (Date.now() < this.nextCleanup) return;
+    this.nextCleanup = Date.now() + 3600000;
+    const before = Date.now() - this.config().logRetentionDays * 86400000;
+    const expired = this.db.query("SELECT id FROM jobs WHERE json_extract(exit,'$.finishedAt') < ?").all(before) as { id: string }[];
+    for (const { id } of expired) {
+      if (this.stopped) return;
+      await rm(join(this.root, id), { recursive: true, force: true });
+      this.db.query("DELETE FROM jobs WHERE id=?").run(id);
+    }
+    this.db.query("DELETE FROM calls WHERE finished < ?").run(before);
+  }
+
+  private async wait(job: Row, waitMs: number, signal: AbortSignal): Promise<Exit | null> {
+    const until = Date.now() + waitMs;
+    while (true) {
+      signal.throwIfAborted();
+      const exit = await this.refresh(job);
+      const remaining = until - Date.now();
+      if (exit || remaining <= 0) return exit;
+      await delay(Math.min(50, remaining), undefined, { signal });
+    }
+  }
+
+  private async report(job: Row, exit: Exit | null, limit: number): Promise<Result> {
+    const log = await readOutput(join(this.root, job.id), job.cursor, limit);
+    this.db.query("UPDATE jobs SET cursor=max(cursor,?) WHERE id=?").run(log.nextOffset, job.id);
+    const detail = exit?.error ?? (exit ? "" :
+      "Use process_poll to wait, process_log to read output, process_kill to stop" +
+      (job.interactive ? " or process_write to send input." : "."));
+    const result = text([log.output, `[${summary(job, exit)}]`, detail].filter(Boolean).join("\n"));
+    if (exit && (exit.code !== 0 || exit.timedOut || exit.error)) {
+      result.isError = true;
+      result.errorCode = exit.timedOut ? "TOOL_TIMEOUT" : "TOOL_EXECUTION_ERROR";
+    }
+    return result;
+  }
+
+  async execute(name: ToolName, input: Input, caller: string, req: ToolInvocationRequest, signal: AbortSignal): Promise<Result> {
+    const config = this.config();
+    const scope = JSON.stringify([caller, req.ownerUserId, req.sessionId, req.projectId, req.workspaceDir]);
+    signal.throwIfAborted();
+    if (name === "shell") {
+      const target = input.target ?? config.defaultTarget;
+      if (!Object.hasOwn(config.targets, target)) return invalid("Unknown execution target.");
+      const previous = this.db.query("SELECT cwd FROM jobs WHERE scope=? AND target=? AND cwd IS NOT NULL ORDER BY started DESC, rowid DESC LIMIT 1")
+        .get(scope, target) as { cwd: string } | null;
+      const id = crypto.randomUUID();
+      const dir = join(this.root, id);
+      const pty = input.pty ?? config.pty;
+      const stdin = pty || !!input.stdin;
+      const launch = buildLaunch(config.targets[target], {
+        ...input, pty, stdin, timeoutMs: input.timeoutMs ?? config.timeoutMs,
+      }, req.workspaceDir, previous?.cwd, dir);
+      await mkdir(dir, { recursive: true, mode: 0o700 });
+      const started = Date.now();
+      try {
+        signal.throwIfAborted();
+        await startJob(dir, launch);
+      } catch (error) {
+        await rm(dir, { recursive: true, force: true }).catch(() => {});
+        throw error;
+      }
+      this.db.query("INSERT INTO jobs(id,scope,target,started,interactive) VALUES(?,?,?,?,?)").run(id, scope, target, started, +stdin);
+      const job = this.db.query("SELECT * FROM jobs WHERE id=?").get(id) as Row;
+      try {
+        const exit = await this.wait(job, Math.max(0, (input.yieldMs ?? config.yieldMs) - (Date.now() - started)), signal);
+        const result = await this.report(job, exit, config.maxOutputBytes);
+        signal.throwIfAborted();
+        if (!exit) {
+          this.db.query("UPDATE jobs SET background=1, notified=? WHERE id=?").run(req.sessionId ? 0 : 1, id);
+          result.backgroundJobId = id;
+        }
+        return result;
+      } catch (error) {
+        await killJob(dir).catch(() => {});
+        await this.refresh(job).catch(() => {});
+        throw error;
+      }
+    }
+    if (name === "process_list") {
+      const rows = this.db.query("SELECT * FROM jobs WHERE scope=? ORDER BY started DESC, rowid DESC LIMIT ?")
+        .all(scope, input.limit ?? 30) as Row[];
+      const lines = await Promise.all(rows.map(async job => summary(job, await this.refresh(job))));
+      return text(lines.join("\n") || "No shell jobs.");
+    }
+    const job = this.db.query("SELECT * FROM jobs WHERE id=? AND scope=?").get(input.jobId, scope) as Row | null;
+    if (!job) return invalid("Unknown job in this session.");
+    const dir = join(this.root, job.id);
+    if (name === "process_log") {
+      const log = await readOutput(dir, input.offset ?? 0, Math.min(input.limit ?? config.maxOutputBytes, config.maxOutputBytes), true);
+      return text(`${log.output}\n[nextOffset=${log.nextOffset} size=${log.size}]`);
+    }
+    if (name === "process_poll") {
+      const exit = await this.wait(job, input.waitMs ?? config.yieldMs, signal);
+      return this.report(job, exit, config.maxOutputBytes);
+    }
+    if (await this.refresh(job)) return invalid("Job already finished.");
+    signal.throwIfAborted();
+    if (name === "process_write") {
+      if (!job.interactive) return invalid("Start with stdin or pty enabled to send input.");
+      if (!input.data && !input.eof) return invalid("Provide data or eof.");
+      await writeJob(dir, input.data ?? "", !!input.eof);
+      return text(`Input sent to job ${job.id}.`);
+    }
+    this.db.query("UPDATE jobs SET killed=1 WHERE id=?").run(job.id);
+    await killJob(dir);
+    return text(`Stop requested for job ${job.id}.`);
+  }
+}

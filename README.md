@@ -1,0 +1,77 @@
+# @windline/shell
+
+Windline Shell provides `tools@1` and `settings@1`. It runs commands locally, over SSH, or through an executable and argument template. A command that finishes within 15 seconds returns its output and exit status directly. A longer command returns a job ID and its output so far. When the job ends, Agent interrupts the originating session or starts a turn if it is idle.
+
+## Install
+
+From this checkout with a sibling Core checkout, install the plugin in your Windline home.
+
+```sh
+bun ../core/bin/windline.ts plugin install --local "$PWD" --copy
+bun ../core/bin/windline.ts config validate
+```
+
+Use a Windline Agent build with background completion support for automatic wakeups. Any client of `tools@1` can poll jobs. Disable the corresponding harness built-ins if you want all commands to use Windline Shell.
+
+**Install only in a trusted environment.** The plugin adds no command permission nodes. Agent's normal tool approvals still apply. A plugin with direct access to the tools scope can execute commands under the configured account. Local commands inherit the host process environment. A working directory does not constrain filesystem or network access. Shell commands, input and output may be retained in transcripts or logs. Avoid passing secrets in command text or tool arguments.
+
+## Execution targets
+
+The default configuration has one target named `local`. A configured target map replaces that list. Include only the targets that should be available to the model. An unknown default target fails startup. If omitted, the default is `local` when present, then the alphabetically first target.
+
+```toml
+[windline-shell]
+defaultTarget = "local"
+yieldMs = 15000
+timeoutMs = 0
+pty = false
+maxOutputBytes = 32768
+logRetentionDays = 14
+
+[windline-shell.targets.local]
+type = "local"
+shell = "/bin/bash"
+
+[windline-shell.targets.builder]
+type = "ssh"
+host = "builder"
+cwd = "/work"
+
+[windline-shell.targets.box]
+type = "command"
+argv = ["docker", "exec", "-i", "-w", "{cwd}", "devbox", "sh", "-c", "{command}"]
+cwd = "/workspace"
+```
+
+- **Local** uses Bash on Unix or PowerShell Core on Windows by default. Each invocation gets a new shell. The plugin remembers the last local working directory per session, workspace and target when the shell writes its exit marker. Variables and aliases do not carry over.
+- **SSH** uses the host's `ssh` client and configuration. You can also set `port` and `identityFile`. Set up authentication and host verification before running unattended commands. A PTY request adds `-tt`. The remote shell must accept POSIX syntax for directory and environment setup.
+- **Command** launches an argv array directly. Include exactly one `{command}` and optionally `{cwd}`. Each substitution stays inside its original argument. In the example, the shell inside the existing container evaluates the command. Use `-it` for a Docker target intended for PTY calls. A requested directory without a `{cwd}` placeholder and any environment overrides use a POSIX shell preamble.
+
+The Shell settings page supports live changes. Edit the targets as a JSON object keyed by target name. Changes apply to future calls and persist in plugin data. The standard settings permissions are `settings.providers.windline-shell.read` and `settings.providers.windline-shell.write`. Treat access to edit targets as access to execute commands.
+
+## Model tools
+
+| Tool | Input |
+| --- | --- |
+| `shell` | `command`, optional `target`, `cwd`, `env`, `yieldMs`, `timeoutMs`, `pty`, `stdin`, `cols`, `rows` |
+| `process_list` | Optional `limit` for recent jobs |
+| `process_poll` | `jobId`, optional `waitMs` for new output and status |
+| `process_log` | `jobId`, optional byte `offset` and `limit` for a log page |
+| `process_write` | `jobId`, `data` and/or `eof` |
+| `process_kill` | `jobId` to stop the local process tree |
+
+Only `shell` is eager. Use `tool_search` or call a known tool through `tool_call`, for example `{"name":"windline-shell/process_poll","arguments":{"jobId":"…","waitMs":500}}`. Process tools operate on jobs in the calling plugin's session and workspace.
+
+Set `yieldMs` to zero to return immediately after launch. The independent `timeoutMs` controls the command's lifetime, with zero meaning unlimited. A caller can also cancel an in-flight invocation. After it yields, use `process_kill` to stop the job. Stopping an SSH or container client cannot guarantee that every remote process stops.
+
+Request `pty: true` for interactive terminal programs on Linux and macOS. Use `stdin: true` for a writable pipe without a terminal. Include a newline to submit a line. `process_poll` advances the output cursor. Use `process_log` to retrieve omitted bytes without moving that cursor.
+
+## Jobs and notifications
+
+Each job runs under a separate Bun supervisor. Linux uses an independent systemd user scope when available. Other hosts use a detached process, which can survive a plugin restart but can be terminated by a service manager that stops the entire process group. The plugin stores job and call records in SQLite and combined stdout and stderr in the job directory. Finished logs expire after 14 days by default. The output limit bounds individual responses, so plan disk space for the full log.
+
+A yielded call returns `backgroundJobId`. On exit the plugin emits `tools@1:ToolJobFinished` with the ID, status and exit code. Agent matches that ID to the original provider and session. The internal notification carries no command text or output. The model can retrieve output with the process tools. If Windline is stopped, delivery waits until the supervisor's exit record is reconciled on a subsequent start.
+
+## Development
+
+Install the sibling Core and Agent dependencies and build Core's SDK. Run `bun install --frozen-lockfile`, `bun run typecheck` and `bun test`. The integration test loads Core, Agent and Shell in a temporary home with simulated inference.
