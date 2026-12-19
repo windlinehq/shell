@@ -9,7 +9,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@windline/sdk": "0.2.1",
+    "@windline/sdk": "link:../core/packages/sdk",
     "ajv": "8.20.0"
   },
   "devDependencies": {

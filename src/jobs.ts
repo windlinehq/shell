@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { PluginContext, ToolInvocationRequest, ToolResult } from "@windline/sdk";
 import type { Input, ToolName } from "./catalog.js";
+import { resolveEnvironment } from "./config.js";
 import { readOutput } from "./output.js";
 import { jobExit, killJob, startJob, writeJob } from "./runner.js";
 import { buildLaunch } from "./targets.js";
@@ -139,10 +140,15 @@ export class Jobs {
       const dir = join(this.root, id);
       const pty = input.pty ?? config.pty;
       const stdin = pty || !!input.stdin;
+      const envOverrides = input.env ?? {};
+      const envDefaults = Object.fromEntries(Object.entries(config.env).filter(([name]) => !Object.hasOwn(envOverrides, name)));
+      const localEnv = config.targets[target].type === "local"
+        ? { ...await resolveEnvironment(this.context, envDefaults), ...envOverrides }
+        : undefined;
       const launch = buildLaunch(config.targets[target], {
         ...input, pty, stdin, timeoutMs: input.timeoutMs ?? config.timeoutMs,
         // SSH and command templates embed env in argv. Keep saved values local.
-        ...(config.targets[target].type === "local" ? { env: { ...config.env, ...input.env } } : {}),
+        ...(localEnv === undefined ? {} : { env: localEnv }),
       }, req.workspaceDir, previous?.cwd, dir);
       await mkdir(dir, { recursive: true, mode: 0o700 });
       const started = Date.now();

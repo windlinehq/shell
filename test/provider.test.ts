@@ -11,13 +11,17 @@ const caller = { caller: "plugin:test-agent" };
 async function fixture() {
   const temp = await mkdtempDisposable(join(tmpdir(), "shell-provider-"));
   const events: unknown[] = [];
+  const secretReads: unknown[][] = [];
   const config: ShellConfig = {
     targets: { local: { type: "local" }, wrapper: { type: "command", argv: ["sh", "-c", "{command}"] } },
     env: {}, defaultTarget: "local", notifyOnCompletion: true, pty: false, yieldMs: 3000, timeoutMs: 8000, logRetentionDays: 14, maxOutputBytes: 1024,
   };
   const context = {
     name: "windline-shell", dataDir: temp.path, log() {}, permissions: { check: () => ({ allowed: false }) },
-    scopes: { providers: () => ["test-agent"] },
+    scopes: {
+      providers: (ref: string) => ref === "agent@1" ? ["test-agent"] : ref === "secret@1" ? ["test-secrets"] : [],
+      call: async (...args: unknown[]) => { secretReads.push(args); return { value: "runtime-secret" }; },
+    },
     emit: async (_ref: string, _event: string, data: unknown) => { events.push(data); return { errors: [] }; },
   } as unknown as PluginContext;
   let provider = new ShellProvider(context, () => config);
@@ -26,7 +30,7 @@ async function fixture() {
       callId: crypto.randomUUID(), sessionId: "a", ownerUserId: "owner", workspaceDir: temp.path, name, input, ...overrides,
     }) as ToolResult & { backgroundJobId?: string; jobId?: string };
   return {
-    call, events, config, dir: temp.path, get scope() { return provider.scope; },
+    call, events, secretReads, config, dir: temp.path, get scope() { return provider.scope; },
     async restart() { await provider.close(); provider = new ShellProvider(context, () => config); },
     async [Symbol.asyncDispose]() { await provider.close(); await temp.remove(); },
   };
@@ -169,4 +173,23 @@ test.skipIf(process.platform === "win32")("local environment defaults allow over
   expect(output(await f.call("shell", { command, env: { WINDLINE_SHELL_TEST: "per-call" } }))).toContain("per-call");
   expect(output(await f.call("shell", { target: "wrapper", command }))).not.toContain("local-default");
   expect(JSON.stringify(await f.scope.listTools(caller))).not.toContain("local-default");
+});
+
+test.skipIf(process.platform === "win32")("resolves configured secret references into local child environments only", async () => {
+  await using f = await fixture();
+  f.config.env = { WINDLINE_SHELL_PRIVATE: "secret:secret-id:test-secrets" };
+  const result = await f.call("shell", {
+    command: 'test -n "$WINDLINE_SHELL_PRIVATE" && echo configured',
+  }, { callId: "secret-env-call" });
+  expect(output(result)).toContain("configured");
+  expect(JSON.stringify(await f.scope.listTools(caller))).not.toContain("runtime-secret");
+  expect(JSON.stringify(f.events)).not.toContain("runtime-secret");
+  expect(JSON.stringify(await f.scope.getToolRun(caller, "secret-env-call"))).not.toContain("runtime-secret");
+  expect(f.secretReads).toHaveLength(1);
+  const override = await f.call("shell", {
+    command: 'test "$WINDLINE_SHELL_PRIVATE" = per-call && echo override',
+    env: { WINDLINE_SHELL_PRIVATE: "per-call" },
+  });
+  expect(output(override)).toContain("override");
+  expect(f.secretReads).toHaveLength(1);
 });

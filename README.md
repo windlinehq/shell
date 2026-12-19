@@ -1,6 +1,6 @@
 # @windline/shell
 
-Windline Shell provides `tools@1` and `settings@1`. It runs commands locally, over SSH, or through an executable and argument template. A command that finishes within 15 seconds returns its output and exit status directly. A longer command returns a job ID and its output so far. By default when the job ends, Agent interrupts the originating session or starts a turn if it is idle.
+Windline Shell provides `tools@1`. It runs commands locally, over SSH, or through an executable and argument template. A command that finishes within 15 seconds returns its output and exit status directly. A longer command returns a job ID and its output so far. By default when the job ends, Agent interrupts the originating session or starts a turn if it is idle.
 
 ## Install
 
@@ -31,6 +31,7 @@ logRetentionDays = 14
 
 [windline-shell.env]
 LANG = "C"
+# API_TOKEN = "secret:ID:secret-provider"
 
 [windline-shell.targets.local]
 type = "local"
@@ -51,15 +52,13 @@ cwd = "/workspace"
 - **SSH** uses the host's `ssh` client and configuration. You can also set `port` and `identityFile`. Set up authentication and host verification before running unattended commands. A PTY request adds `-tt`. The remote shell must accept POSIX syntax for directory and environment setup.
 - **Command** launches an argv array directly. Include exactly one `{command}` and optionally `{cwd}`. Each substitution stays inside its original argument. In the example, the shell inside the existing container evaluates the command. Use `-it` for a Docker target intended for PTY calls. A requested directory without a `{cwd}` placeholder and any environment overrides use a POSIX shell preamble.
 
-In **Shell → Execution targets**, add a named row and select Local, SSH or Command. Fill in only the fields for that type. For a Command target, add the executable and each argument as separate entries. Save the target list and default selection together. Existing target maps in startup configuration and saved overrides keep their original format.
+Edit target definitions in the `[windline-shell.targets]` section of `config.toml`. Targets are operator-managed because they choose where commands run and may contain executable arguments. A config client can choose a default from the configured target names, but cannot add or change target definitions. Core validates the target map and the default target together before committing a config change or reloading the file. Target changes take effect for future calls after they are committed.
 
 Every target has an optional **Default working directory** (`cwd`). A local target resolves relative defaults from the workspace. Later calls use the remembered directory until the session, workspace or target changes. A call can supply its own `cwd`. On SSH and Command targets the default applies to every call without a `cwd`.
 
-Under **Shell → Local environment**, add a variable name, enter its value in the masked field, and save. The local shell inherits the host environment, then applies these defaults and finally the call's own `env`. SSH and Command targets receive only explicit per-call overrides. Clear a value to inherit its startup default or remove the name to stop applying that default. Up to 64 names are supported, with 4,096 characters per value and 48 KiB total.
+Set local environment defaults in the `[windline-shell.env]` section of `config.toml`. The local shell inherits the host environment, then applies these defaults and finally the call's own `env`. SSH and Command targets receive only explicit per-call overrides. Up to 64 names are supported, with 4,096 characters per value and 48 KiB total. Use `secret:<id>` or `secret:<id>:<provider>` for credentials stored through `secret@1`; an unqualified ID requires exactly one active secret provider. Shell resolves references only when starting a local command. Grant Shell `secret.plugin.windline-shell.read` to the secret's scope. Literal strings remain plaintext in `config.toml`, so use secret references for credentials. Environment values and secret references are not returned by the config API or included in tool descriptions and domain events.
 
-Settings responses include names and whether a value is set. Saved overrides are plaintext in a private file (mode `0600`). Any local command can read these values and print them into logs or transcripts.
-
-Changes apply to future calls and persist in plugin data. The standard settings permissions are `settings.providers.windline-shell.read` and `settings.providers.windline-shell.write`. Treat access to edit targets as access to execute commands.
+Runtime defaults such as yield time, timeout, output limit, pseudo-terminal use and completion notifications are available through Core's plugin config API. They apply to future calls after Save. The required config permissions are `config.plugins.windline-shell.read` and `config.plugins.windline-shell.write`. Treat write access as permission to change command execution behavior. Any local command can read configured environment values and print them into logs or transcripts.
 
 ## Model tools
 
@@ -82,7 +81,7 @@ Request `pty: true` for interactive terminal programs on Linux and macOS. Use `s
 
 Each job runs under a separate Bun supervisor. Linux uses an independent systemd user scope when available. Other hosts use a detached process, which can survive a plugin restart but can be terminated by a service manager that stops the entire process group. The plugin stores job and call records in SQLite and combined stdout and stderr in the job directory. Finished logs expire after 14 days by default. The output limit bounds individual responses, so plan disk space for the full log.
 
-Turn off **Notify Agent when background jobs finish** or set `notifyOnCompletion = false` to poll new jobs manually. This choice is recorded when a command starts. A muted job returns `jobId` and includes its ID in the text result. It remains available through the process tools after a restart.
+Set `notifyOnCompletion = false` to poll new jobs manually. This choice is recorded when a command starts. A muted job returns `jobId` and includes its ID in the text result. It remains available through the process tools after a restart.
 
 With notifications on, a yielded call returns `backgroundJobId`. On exit the plugin emits `tools@1:ToolJobFinished` with the ID, status and exit code. Agent matches that ID to the original provider and session. The internal notification carries no command text or output. The model can retrieve output with the process tools. If Windline is stopped, delivery waits until the supervisor's exit record is reconciled on a subsequent start.
 

@@ -1,9 +1,9 @@
-import { SETTINGS_EDITABLE_FIELDS, SETTINGS_EVENT_SCHEMAS, TOOLS_EDITABLE_FIELDS } from "@windline/sdk";
-import type { PluginDefinition, SettingsScopeProvider, ToolsScopeProvider } from "@windline/sdk";
+import { TOOLS_EDITABLE_FIELDS } from "@windline/sdk";
+import type { PluginDefinition, ToolsScopeProvider } from "@windline/sdk";
+import { readShellConfig, shellConfigExtension } from "./config.js";
 import { ShellProvider } from "./provider.js";
-import { ShellSettings } from "./settings.js";
 
-let state: { shell: ShellProvider; settings: ShellSettings } | undefined;
+let state: { shell: ShellProvider; unsubscribeConfig: () => void } | undefined;
 
 // Core binds method descriptors before init, so resolve the live provider on each call.
 function bind<T extends object>(keys: readonly (keyof T & string)[], select: (ready: NonNullable<typeof state>) => T) {
@@ -15,13 +15,12 @@ function bind<T extends object>(keys: readonly (keyof T & string)[], select: (re
 }
 
 export default {
+  config: shellConfigExtension,
   scopes: {
     "tools@1": bind<ToolsScopeProvider>(["listTools", "getTool", "invokeTool", "cancelToolRun", "getToolRun", "listToolRuns"], s => s.shell.scope),
-    "settings@1": bind<SettingsScopeProvider>(["open", "refresh", "change", "save", "discard", "action", "close"], s => s.settings.provider),
   },
-  editableFields: { ...SETTINGS_EDITABLE_FIELDS, ...TOOLS_EDITABLE_FIELDS, "tools@1:ToolJobFinished": [] },
+  editableFields: { ...TOOLS_EDITABLE_FIELDS, "tools@1:ToolJobFinished": [] },
   eventSchemas: {
-    ...SETTINGS_EVENT_SCHEMAS,
     "tools@1:ToolJobFinished": {
       type: "object", additionalProperties: false, required: ["jobId", "status", "exitCode"],
       properties: {
@@ -32,13 +31,25 @@ export default {
     },
   },
   async init(context) {
-    const settings = await ShellSettings.open(context);
-    state = { settings, shell: new ShellProvider(context, () => settings.current()) };
+    const shell = new ShellProvider(context, () => readShellConfig(context.config.get()));
+    const unsubscribeConfig = context.config.onChange(async (next, previous) => {
+      const before = readShellConfig(previous);
+      const after = readShellConfig(next);
+      const toolCatalogChanged = JSON.stringify(before.targets) !== JSON.stringify(after.targets)
+        || before.defaultTarget !== after.defaultTarget
+        || before.yieldMs !== after.yieldMs
+        || before.notifyOnCompletion !== after.notifyOnCompletion;
+      if (!toolCatalogChanged) return;
+      await context.emit("tools@1", "ToolsChanged", {
+        provider: context.name, reason: "updated", added: [], removed: [],
+      }, undefined, { editableFields: [] }).catch(() => undefined);
+    });
+    state = { shell, unsubscribeConfig };
   },
   async unload() {
     const active = state;
     state = undefined;
+    active?.unsubscribeConfig();
     await active?.shell.close();
-    active?.settings.dispose();
   },
 } satisfies PluginDefinition;

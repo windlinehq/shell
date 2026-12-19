@@ -19,6 +19,20 @@ test("only a yielded job that finishes on its own interrupts inference through C
   const home = tmp.path;
   await install(home, "agent");
   await install(home, "shell");
+  await writeFile(join(home, "config.toml"), `[windline-shell]
+defaultTarget = "local"
+yieldMs = 1234
+
+[windline-shell.env]
+API_TOKEN = "private-config-value"
+
+[windline-shell.targets.local]
+type = "local"
+
+[windline-shell.targets.builder]
+type = "ssh"
+host = "private-builder.internal"
+`);
   const fixture = join(home, "plugins", "test-model");
   await mkdir(fixture);
   await writeFile(join(fixture, "windline.json"), JSON.stringify({
@@ -63,8 +77,23 @@ test("only a yielded job that finishes on its own interrupts inference through C
     const user = core.permissions.createUser("tester");
     core.permissions.attachPrincipal("plugin:test-model", user.id);
     core.permissions.attachPrincipal("plugin:windline-agent", user.id);
-    for (const node of ["agent.*", "inference.run"]) core.permissions.grantUserPermission(user.id, node);
+    for (const node of ["agent.*", "inference.run", "config.plugins.windline-shell.read", "config.plugins.windline-shell.write"])
+      core.permissions.grantUserPermission(user.id, node);
     const { token } = core.tokens.mint({ userId: user.id });
+    const config = await context.config.describe(token, "windline-shell");
+    expect(config.values).toEqual({ defaultTarget: "local", yieldMs: 1234 });
+    expect(config.options?.targets).toEqual([
+      { value: "builder", label: "builder" },
+      { value: "local", label: "local" },
+    ]);
+    expect(Object.keys(config.schema.properties as Record<string, unknown>)).not.toContain("targets");
+    expect(Object.keys(config.schema.properties as Record<string, unknown>)).not.toContain("env");
+    expect(JSON.stringify(config)).not.toContain("private-config-value");
+    expect(JSON.stringify(config)).not.toContain("private-builder.internal");
+    const updatedConfig = await context.config.patch(token, "windline-shell", config.revision, { yieldMs: 4_321 });
+    expect(updatedConfig.values.yieldMs).toBe(4_321);
+    const liveTools = await context.scopes.call("tools@1", "windline-shell", "listTools") as { name: string; description: string }[];
+    expect(liveTools.find(tool => tool.name === "shell")?.description).toContain("Yields after 4321 ms by default.");
     const { delegation } = core.tokens.signDelegation({ token, plugin: "windline-agent" });
     const { call } = context.scope("agent@1");
     const project = await call("createProject", { delegation, name: "demo", workspaceDir: home }) as Project;
