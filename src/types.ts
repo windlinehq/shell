@@ -5,6 +5,7 @@ export type Target =
 export interface ShellConfig {
   targets: Record<string, Target>;
   defaultTarget: string;
+  env: Record<string, string>;
   notifyOnCompletion: boolean;
   yieldMs: number;
   timeoutMs: number;

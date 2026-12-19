@@ -141,6 +141,8 @@ export class Jobs {
       const stdin = pty || !!input.stdin;
       const launch = buildLaunch(config.targets[target], {
         ...input, pty, stdin, timeoutMs: input.timeoutMs ?? config.timeoutMs,
+        // SSH and command templates embed env in argv. Keep saved values local.
+        ...(config.targets[target].type === "local" ? { env: { ...config.env, ...input.env } } : {}),
       }, req.workspaceDir, previous?.cwd, dir);
       await mkdir(dir, { recursive: true, mode: 0o700 });
       const started = Date.now();

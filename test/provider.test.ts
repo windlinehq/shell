@@ -13,7 +13,7 @@ async function fixture() {
   const events: unknown[] = [];
   const config: ShellConfig = {
     targets: { local: { type: "local" }, wrapper: { type: "command", argv: ["sh", "-c", "{command}"] } },
-    defaultTarget: "local", notifyOnCompletion: true, pty: false, yieldMs: 3000, timeoutMs: 8000, logRetentionDays: 14, maxOutputBytes: 1024,
+    env: {}, defaultTarget: "local", notifyOnCompletion: true, pty: false, yieldMs: 3000, timeoutMs: 8000, logRetentionDays: 14, maxOutputBytes: 1024,
   };
   const context = {
     name: "windline-shell", dataDir: temp.path, log() {}, permissions: { check: () => ({ allowed: false }) },
@@ -141,4 +141,14 @@ test.skipIf(process.platform === "win32")("muted jobs remain pollable without wa
   expect(output(result)).toContain("done");
   await Bun.sleep(400);
   expect(f.events).toEqual([]);
+});
+
+test.skipIf(process.platform === "win32")("local environment defaults allow overrides and stay off wrapper command lines", async () => {
+  await using f = await fixture();
+  f.config.env = { WINDLINE_SHELL_TEST: "local-default" };
+  const command = 'printf "%s" "$WINDLINE_SHELL_TEST"';
+  expect(output(await f.call("shell", { command }))).toContain("local-default");
+  expect(output(await f.call("shell", { command, env: { WINDLINE_SHELL_TEST: "per-call" } }))).toContain("per-call");
+  expect(output(await f.call("shell", { target: "wrapper", command }))).not.toContain("local-default");
+  expect(JSON.stringify(await f.scope.listTools(caller))).not.toContain("local-default");
 });

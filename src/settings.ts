@@ -17,6 +17,7 @@ import type { ShellConfig, Target } from "./types.js";
 const DEFAULT_CONFIG: ShellConfig = {
   targets: { local: { type: "local" } },
   defaultTarget: "local",
+  env: {},
   notifyOnCompletion: true,
   yieldMs: 15_000,
   timeoutMs: 0,
@@ -32,7 +33,34 @@ const MAX_LOG_RETENTION_DAYS = 3_650;
 const MAX_TIMEOUT_MS = 2_147_483_647;
 const SETTING_IDS = ["targets", "defaultTarget", "notifyOnCompletion", "yieldMs", "timeoutMs", "maxOutputBytes", "logRetentionDays", "pty"] as const;
 type SettingId = typeof SETTING_IDS[number];
-type RuntimeOverrides = Partial<ShellConfig>;
+// A null entry inherits the startup value without copying it to disk.
+type EnvOverrides = Record<string, string | null>;
+type RuntimeOverrides = Partial<Omit<ShellConfig, "env">> & { env?: EnvOverrides };
+const MAX_ENV_NAMES = 64;
+
+function validEnvNames(names: unknown): names is string[] {
+  return Array.isArray(names) && names.length <= MAX_ENV_NAMES && new Set(names).size === names.length
+    && names.every(name => typeof name === "string" && /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(name));
+}
+
+function validEnvValue(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 4096 && !value.includes("\0");
+}
+
+function validEnv(env: unknown, allowInherited: boolean): env is EnvOverrides {
+  return isRecord(env) && validEnvNames(Object.keys(env))
+    && Object.values(env).every(value => (allowInherited && value === null) || validEnvValue(value))
+    && Buffer.byteLength(JSON.stringify(env)) <= 49_152;
+}
+
+function effectiveConfig(startup: ShellConfig, overrides: RuntimeOverrides): ShellConfig {
+  const { env, ...other } = overrides;
+  const values = Object.entries(env ?? startup.env).flatMap(([key, value]) => {
+    if (value !== null) return [[key, value]];
+    return Object.hasOwn(startup.env, key) ? [[key, startup.env[key]]] : [];
+  });
+  return { ...startup, ...other, env: Object.fromEntries(values), targets: cloneTargets(other.targets ?? startup.targets) };
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -93,6 +121,8 @@ function isIntegerInRange(value: unknown, min: number, max: number): value is nu
 
 function configuredDefaults(config: PluginContext["config"]): ShellConfig {
   const targets = configuredTargets(config.targets);
+  const env = config.env === undefined ? DEFAULT_CONFIG.env : config.env;
+  if (!validEnv(env, false)) throw new Error("Invalid Shell environment config.");
   const defaultTarget = config.defaultTarget ?? (Object.hasOwn(targets, "local") ? "local" : Object.keys(targets).sort()[0]);
   if (typeof defaultTarget !== "string" || !Object.hasOwn(targets, defaultTarget)) {
     throw new Error("Shell defaultTarget must name a configured target.");
@@ -100,6 +130,7 @@ function configuredDefaults(config: PluginContext["config"]): ShellConfig {
   return {
     targets,
     defaultTarget,
+    env: { ...env } as Record<string, string>,
     notifyOnCompletion: typeof config.notifyOnCompletion === "boolean" ? config.notifyOnCompletion : DEFAULT_CONFIG.notifyOnCompletion,
     yieldMs: isIntegerInRange(config.yieldMs, 0, 600_000) ? config.yieldMs : DEFAULT_CONFIG.yieldMs,
     timeoutMs: isIntegerInRange(config.timeoutMs, 0, MAX_TIMEOUT_MS) ? config.timeoutMs : DEFAULT_CONFIG.timeoutMs,
@@ -113,10 +144,6 @@ function targetsInputValue(value: Record<string, Target>): SettingValue {
   return Object.entries(value).map(([name, target]) => ({ name, ...target }));
 }
 
-function cloneConfig(value: ShellConfig): ShellConfig {
-  return { ...value, targets: cloneTargets(value.targets) };
-}
-
 function validFullConfig(value: ShellConfig): boolean {
   return Object.hasOwn(value.targets, value.defaultTarget)
     && isIntegerInRange(value.yieldMs, 0, 600_000)
@@ -128,10 +155,14 @@ function validFullConfig(value: ShellConfig): boolean {
 }
 
 function parseStoredOverrides(value: unknown, startup: ShellConfig): RuntimeOverrides {
-  if (!isRecord(value) || Object.keys(value).some((key) => !SETTING_IDS.includes(key as SettingId))) {
+  if (!isRecord(value) || Object.keys(value).some((key) => key !== "env" && !SETTING_IDS.includes(key as SettingId))) {
     throw new Error("Invalid Shell settings file.");
   }
   const parsed: RuntimeOverrides = {};
+  if (Object.hasOwn(value, "env")) {
+    if (!validEnv(value.env, true)) throw new Error("Invalid Shell settings file.");
+    parsed.env = value.env;
+  }
   if (Object.hasOwn(value, "targets")) {
     const targets = parseTargets(value.targets);
     if (!targets) throw new Error("Invalid Shell settings file.");
@@ -162,7 +193,7 @@ function parseStoredOverrides(value: unknown, startup: ShellConfig): RuntimeOver
     if (typeof value[key] !== "boolean") throw new Error("Invalid Shell settings file.");
     parsed[key] = value[key];
   }
-  const effective: ShellConfig = { ...startup, ...parsed, targets: parsed.targets ?? startup.targets };
+  const effective = effectiveConfig(startup, parsed);
   if (!validFullConfig(effective)) throw new Error("Invalid Shell settings file.");
   return parsed;
 }
@@ -195,12 +226,7 @@ export class ShellSettings {
   }
 
   current(): ShellConfig {
-    const overrides = this.overrides;
-    return cloneConfig({
-      ...this.startup,
-      ...overrides,
-      targets: overrides.targets ?? this.startup.targets,
-    });
+    return effectiveConfig(this.startup, this.overrides);
   }
 
   dispose(): void {
@@ -222,6 +248,7 @@ export class ShellSettings {
       targetOptions.push({ value: effective.defaultTarget, label: `${effective.defaultTarget} (not configured)`, disabled: true, disabledReason: "Configure this target before selecting it." });
     }
     const values = this.overrides;
+    const names = Object.hasOwn(draft, "envNames") ? draft.envNames ?? Object.keys(this.startup.env) : Object.keys(values.env ?? this.startup.env);
     return [
       {
         kind: "group", id: "execution-targets", label: "Execution targets", items: [
@@ -255,6 +282,22 @@ export class ShellSettings {
             default: this.startup.defaultTarget,
             options: targetOptions,
           },
+        ],
+      },
+      {
+        kind: "group", id: "environment", label: "Local environment", items: [
+          {
+            kind: "input", id: "envNames", label: "Variable names", type: "list", mode: "configured",
+            description: "Add a name here, then set its value below. Only local commands receive these defaults. Each call can override them.",
+            default: Object.keys(this.startup.env),
+            ...(values.env === undefined ? {} : { value: Object.keys(values.env) }),
+            maxItems: MAX_ENV_NAMES, items: { type: "text", maxLength: 128 },
+          },
+          ...(validEnvNames(names) ? names : Object.keys(values.env ?? this.startup.env)).map((name): SettingsItem => ({
+            kind: "input", id: `env.${name}`, label: name, type: "secret", mode: "configured",
+            isSet: Object.hasOwn(effective.env, name),
+            description: "Stored in a private file. Clear to use the startup value, if configured.",
+          })),
         ],
       },
       {
@@ -303,12 +346,39 @@ export class ShellSettings {
     ];
   }
 
+  private environmentPatch(patch: SettingsPatch): EnvOverrides | undefined {
+    const current = this.overrides.env;
+    const reset = Object.hasOwn(patch, "envNames") && patch.envNames === undefined;
+    const names = patch.envNames ?? Object.keys(reset ? this.startup.env : current ?? this.startup.env);
+    if (!validEnvNames(names)) throw new Error("Use unique variable names with letters, digits and underscores. Start with a letter or underscore.");
+    const env = new Map<string, string | null>();
+    for (const name of names) {
+      env.set(name, !reset && current && Object.hasOwn(current, name) ? current[name] : null);
+    }
+    for (const [id, value] of Object.entries(patch)) {
+      if (!id.startsWith("env.")) continue;
+      const name = id.slice(4);
+      if (!env.has(name)) throw new Error("Keep the variable name while editing its value.");
+      if (value !== undefined && !validEnvValue(value)) throw new Error("Use at most 4,096 characters per value, without null characters.");
+      env.set(name, value ?? null);
+    }
+    const result = Object.fromEntries(env);
+    if (!validEnv(result, true)) throw new Error("Keep local environment settings below 48 KiB.");
+    return reset && [...env.values()].every(value => value === null) ? undefined : result;
+  }
+
   private validate(patch: SettingsPatch): SettingsIssue[] {
     const issues: SettingsIssue[] = [];
     const candidate: ShellConfig = this.current();
     let targetsInvalid = false;
+    try {
+      this.environmentPatch(patch);
+    } catch (error) {
+      issues.push({ inputId: "envNames", message: (error as Error).message });
+    }
 
     for (const [id, value] of Object.entries(patch)) {
+      if (id === "envNames" || id.startsWith("env.")) continue;
       if (!SETTING_IDS.includes(id as SettingId)) {
         issues.push({ inputId: id, message: "This setting is not supported." });
         continue;
@@ -363,7 +433,13 @@ export class ShellSettings {
 
   private async commit(patch: SettingsPatch): Promise<void> {
     const next: RuntimeOverrides = { ...this.overrides };
+    if (Object.keys(patch).some(id => id === "envNames" || id.startsWith("env."))) {
+      const env = this.environmentPatch(patch);
+      if (env === undefined) delete next.env;
+      else next.env = env;
+    }
     for (const [id, value] of Object.entries(patch)) {
+      if (id === "envNames" || id.startsWith("env.")) continue;
       if (!SETTING_IDS.includes(id as SettingId)) throw new Error("Unsupported Shell setting.");
       if (value === undefined) {
         delete next[id as SettingId];
@@ -379,7 +455,7 @@ export class ShellSettings {
       else if ((id === "pty" || id === "notifyOnCompletion") && typeof value === "boolean") next[id] = value;
       else throw new Error("Invalid Shell setting value.");
     }
-    const effective: ShellConfig = { ...this.startup, ...next, targets: next.targets ?? this.startup.targets };
+    const effective = effectiveConfig(this.startup, next);
     if (!validFullConfig(effective)) throw new Error("Invalid Shell settings combination.");
     await this.writeOverrides(next);
     this.overrides = next;

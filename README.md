@@ -29,6 +29,9 @@ pty = false
 maxOutputBytes = 32768
 logRetentionDays = 14
 
+[windline-shell.env]
+LANG = "C"
+
 [windline-shell.targets.local]
 type = "local"
 shell = "/bin/bash"
@@ -51,6 +54,10 @@ cwd = "/workspace"
 In **Shell → Execution targets**, add a named row and select Local, SSH or Command. Fill in only the fields for that type. For a Command target, add the executable and each argument as separate entries. Save the target list and default selection together. Existing target maps in startup configuration and saved overrides keep their original format.
 
 Every target has an optional **Default working directory** (`cwd`). A local target resolves relative defaults from the workspace. Later calls use the remembered directory until the session, workspace or target changes. A call can supply its own `cwd`. On SSH and Command targets the default applies to every call without a `cwd`.
+
+Under **Shell → Local environment**, add a variable name, enter its value in the masked field, and save. The local shell inherits the host environment, then applies these defaults and finally the call's own `env`. SSH and Command targets receive only explicit per-call overrides. Clear a value to inherit its startup default or remove the name to stop applying that default. Up to 64 names are supported, with 4,096 characters per value and 48 KiB total.
+
+Settings responses include names and whether a value is set. Saved overrides are plaintext in a private file (mode `0600`). Any local command can read these values and print them into logs or transcripts.
 
 Changes apply to future calls and persist in plugin data. The standard settings permissions are `settings.providers.windline-shell.read` and `settings.providers.windline-shell.write`. Treat access to edit targets as access to execute commands.
 

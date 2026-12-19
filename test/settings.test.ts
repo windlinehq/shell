@@ -66,6 +66,7 @@ test("uses configurable defaults and returns isolated live config", async () => 
       pty: true,
     }));
     expect(settings.current()).toEqual({
+      env: {},
       notifyOnCompletion: true,
       targets: { remote: { type: "ssh", host: "builder.example" } },
       defaultTarget: "remote",
@@ -269,5 +270,52 @@ test("structured rows can rename the default target atomically and reject duplic
     const restarted = await ShellSettings.open(startup);
     expect(restarted.current()).toMatchObject({ defaultTarget: "work", targets: { work: { type: "local", cwd: "src" } } });
     restarted.dispose();
+  });
+});
+
+test("local environment values are write-only and inherit startup defaults", async () => {
+  await withDataDir(async dataDir => {
+    const startup = context(dataDir, { env: { LANG: "startup-value" } });
+    const settings = await ShellSettings.open(startup);
+    const opened = await settings.provider.open(surface, ownerProof);
+    if (!opened.ok) throw new Error(opened.code);
+    let { snapshot } = opened;
+    expect(findInput(snapshot, "env.LANG")).toMatchObject({ type: "secret", isSet: true });
+    expect(JSON.stringify(snapshot)).not.toContain("startup-value");
+    const proof = () => ({ sessionId: snapshot.sessionId, revision: snapshot.revision, ...ownerProof });
+    const change = async (inputId: string, value: SettingValue) => {
+      const changed = await settings.provider.change(surface, { ...proof(), inputId, value, mode: "configured", op: "set" });
+      if (!changed.ok) throw new Error(changed.code);
+      snapshot = changed.snapshot;
+      expect(JSON.stringify(snapshot)).not.toContain("runtime-value");
+    };
+    const save = async () => {
+      const saved = await settings.provider.save(surface, proof());
+      if (!saved.ok) throw new Error(saved.code);
+      snapshot = saved.snapshot;
+      expect(JSON.stringify(snapshot)).not.toContain("runtime-value");
+    };
+    await change("envNames", ["BAD KEY"]);
+    expect(snapshot.issues[0]?.inputId).toBe("envNames");
+    await change("envNames", ["LANG", "LANG"]);
+    expect(snapshot.issues[0]?.inputId).toBe("envNames");
+    await change("envNames", ["LANG", "TOKEN"]);
+    expect(findInput(snapshot, "env.TOKEN")).toMatchObject({ type: "secret", isSet: false });
+    await change("env.TOKEN", "runtime-value\0");
+    expect(snapshot.issues[0]?.inputId).toBe("envNames");
+    await change("env.TOKEN", "runtime-value");
+    expect(snapshot.issues).toEqual([]);
+    await save();
+    expect(findInput(snapshot, "env.TOKEN")).toMatchObject({ type: "secret", isSet: true });
+    expect(await readFile(join(dataDir, "settings.json"), "utf8")).not.toContain("startup-value");
+    const restarted = await ShellSettings.open(startup);
+    expect(restarted.current().env).toEqual({ LANG: "startup-value", TOKEN: "runtime-value" });
+    restarted.dispose();
+    await change("envNames", []);
+    await save();
+    expect(settings.current().env).toEqual({});
+    expect(await readFile(join(dataDir, "settings.json"), "utf8")).not.toContain("runtime-value");
+    settings.dispose();
+    await expect(ShellSettings.open(context(dataDir, { env: { "2BAD": "example" } }))).rejects.toThrow("environment");
   });
 });
