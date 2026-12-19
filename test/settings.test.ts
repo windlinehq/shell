@@ -159,19 +159,22 @@ test("validates target maps and cross-field defaults before saving", async () =>
       revision: opened.snapshot.revision,
       delegation: ownerProof.delegation,
       inputId: "targets",
-      mode: "live",
+      mode: "configured",
       op: "set",
-      value: JSON.stringify(targets, null, 2),
+      value: Object.entries(targets).map(([name, target]) => ({ name, ...target })),
     });
     expect(targetChange.ok).toBe(true);
     if (!targetChange.ok) return;
 
+    expect(settings.current().targets.remote).toBeUndefined();
+    const selector = findInput(targetChange.snapshot, "defaultTarget");
+    expect(selector.type === "select" && selector.options.map(o => o.value)).toContain("remote");
     const defaultChange = await settings.provider.change(surface, {
       sessionId: targetChange.snapshot.sessionId,
       revision: targetChange.snapshot.revision,
       delegation: ownerProof.delegation,
       inputId: "defaultTarget",
-      mode: "live",
+      mode: "configured",
       op: "set",
       value: "remote",
     });
@@ -204,15 +207,19 @@ test("rejects invalid command templates and out of range values", async () => {
       revision: opened.snapshot.revision,
       delegation: ownerProof.delegation,
       inputId: "targets",
-      mode: "live",
+      mode: "configured",
       op: "set",
-      value: JSON.stringify({ local: { type: "command", argv: ["ssh", "builder.example"] } }),
+      value: [{ name: "local", type: "command", argv: ["ssh", "builder.example"] }],
     });
-    expect(badTargets).toMatchObject({ ok: false, code: "INVALID" });
+    if (!badTargets.ok) throw new Error(badTargets.code);
+    expect(badTargets.snapshot.issues[0]?.inputId).toBe("targets");
+    expect(await settings.provider.save(surface, {
+      sessionId: opened.snapshot.sessionId, revision: badTargets.snapshot.revision, ...ownerProof,
+    })).toMatchObject({ ok: false, code: "INVALID" });
 
     const badYield = await settings.provider.change(surface, {
       sessionId: opened.snapshot.sessionId,
-      revision: opened.snapshot.revision,
+      revision: badTargets.snapshot.revision,
       delegation: ownerProof.delegation,
       inputId: "yieldMs",
       mode: "live",
@@ -232,5 +239,34 @@ test("a remote-only configuration never silently falls back to local execution",
     expect(Object.keys(settings.current().targets)).toEqual(["build"]);
     settings.dispose();
     await expect(ShellSettings.open(context(dataDir, { targets, defaultTarget: "wrong" }))).rejects.toThrow("defaultTarget");
+  });
+});
+
+test("structured rows can rename the default target atomically and reject duplicate names", async () => {
+  await withDataDir(async dataDir => {
+    const startup = context(dataDir);
+    const settings = await ShellSettings.open(startup);
+    const opened = await settings.provider.open(surface, ownerProof);
+    if (!opened.ok) throw new Error(opened.code);
+    let { snapshot } = opened;
+    expect(findInput(snapshot, "targets")).toMatchObject({ type: "list", default: [{ name: "local", type: "local" }] });
+    const proof = () => ({ sessionId: snapshot.sessionId, revision: snapshot.revision, ...ownerProof });
+    const change = async (inputId: string, value: SettingValue) => {
+      const changed = await settings.provider.change(surface, { ...proof(), inputId, value, mode: "configured", op: "set" });
+      if (!changed.ok) throw new Error(changed.code);
+      snapshot = changed.snapshot;
+    };
+    const local = { name: "work", type: "local", cwd: "src", host: "", argv: [] };
+    await change("targets", [local, local]);
+    expect(snapshot.issues[0]?.inputId).toBe("targets");
+    await change("targets", [local]);
+    expect(snapshot.issues[0]?.inputId).toBe("targets");
+    await change("defaultTarget", "work");
+    expect(snapshot.issues).toEqual([]);
+    expect((await settings.provider.save(surface, proof())).ok).toBe(true);
+    settings.dispose();
+    const restarted = await ShellSettings.open(startup);
+    expect(restarted.current()).toMatchObject({ defaultTarget: "work", targets: { work: { type: "local", cwd: "src" } } });
+    restarted.dispose();
   });
 });

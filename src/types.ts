@@ -1,5 +1,5 @@
 export type Target =
-  | { type: "local"; shell?: string }
+  | { type: "local"; shell?: string; cwd?: string }
   | { type: "ssh"; host: string; port?: number; identityFile?: string; cwd?: string }
   | { type: "command"; argv: string[]; cwd?: string };
 export interface ShellConfig {

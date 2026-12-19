@@ -25,7 +25,6 @@ const DEFAULT_CONFIG: ShellConfig = {
 };
 
 const MAX_TARGETS = 32;
-const MAX_TARGET_TEXT_LENGTH = 32_768;
 const MAX_SETTINGS_FILE_BYTES = 131_072;
 const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 const MAX_LOG_RETENTION_DAYS = 3_650;
@@ -61,12 +60,22 @@ function parseTargets(value: unknown): Record<string, Target> | undefined {
 }
 
 function parseTargetsInput(value: unknown): Record<string, Target> | undefined {
-  if (typeof value !== "string" || value.length > MAX_TARGET_TEXT_LENGTH) return undefined;
-  try {
-    return parseTargets(JSON.parse(value) as unknown);
-  } catch {
-    return undefined;
+  if (!Array.isArray(value)) return undefined;
+  const targets: Record<string, Target> = Object.create(null);
+  for (const row of value) {
+    if (!isRecord(row) || typeof row.name !== "string" || !validTargetName(row.name) || Object.hasOwn(targets, row.name)) {
+      return undefined;
+    }
+    const { name, ...target } = row;
+    // Empty optional fields can remain after switching target types in the editor.
+    for (const key of ["shell", "host", "identityFile", "cwd"]) {
+      if (target[key] === "") delete target[key];
+    }
+    if (Array.isArray(target.argv) && !target.argv.length) delete target.argv;
+    if (!validateTarget(target)) return undefined;
+    targets[name] = target;
   }
+  return parseTargets(targets);
 }
 
 function configuredTargets(value: unknown): Record<string, Target> {
@@ -98,8 +107,8 @@ function configuredDefaults(config: PluginContext["config"]): ShellConfig {
   };
 }
 
-function targetsInputValue(value: Record<string, Target>): string {
-  return JSON.stringify(value, null, 2);
+function targetsInputValue(value: Record<string, Target>): SettingValue {
+  return Object.entries(value).map(([name, target]) => ({ name, ...target }));
 }
 
 function cloneConfig(value: ShellConfig): ShellConfig {
@@ -213,14 +222,30 @@ export class ShellSettings {
       {
         kind: "group", id: "execution-targets", label: "Execution targets", items: [
           {
-            kind: "input", id: "targets", label: "Targets", type: "multiline", mode: "live",
-            description: "Edit named targets as JSON. Targets may be local, SSH, or custom argv templates. Command templates must include the literal {command} placeholder and may use {cwd}.",
+            kind: "input", id: "targets", label: "Targets", type: "list", mode: "configured",
+            description: "Name each target and fill in only the fields for its type. Anyone who can edit these targets can run commands.",
             ...(values.targets === undefined ? {} : { value: targetsInputValue(values.targets) }),
             default: targetsInputValue(this.startup.targets),
-            maxLength: MAX_TARGET_TEXT_LENGTH,
+            minItems: 1, maxItems: MAX_TARGETS,
+            items: {
+              type: "object", fields: [
+                { id: "name", label: "Name", type: "text", required: true, maxLength: 64 },
+                { id: "type", label: "Type", type: "select", required: true, options: [
+                  { value: "local", label: "Local" }, { value: "ssh", label: "SSH" }, { value: "command", label: "Command" },
+                ] },
+                { id: "cwd", label: "Default working directory", type: "text",
+                  description: "Local paths start at the workspace. A session's remembered directory takes precedence." },
+                { id: "shell", label: "Local shell", type: "text" },
+                { id: "host", label: "SSH host", type: "text" },
+                { id: "port", label: "SSH port", type: "number", min: 1, max: 65535, step: 1 },
+                { id: "identityFile", label: "SSH identity file", type: "path", target: "file" },
+                { id: "argv", label: "Command arguments", type: "list", items: { type: "text" },
+                  description: "Start with the executable. Include {command} exactly once and optionally {cwd}. Keep credentials out of arguments." },
+              ],
+            },
           },
           {
-            kind: "input", id: "defaultTarget", label: "Default target", type: "select", mode: "live",
+            kind: "input", id: "defaultTarget", label: "Default target", type: "select", mode: "configured",
             description: "Target used when a tool call does not choose one explicitly.",
             ...(values.defaultTarget === undefined ? {} : { value: values.defaultTarget }),
             default: this.startup.defaultTarget,
@@ -284,7 +309,9 @@ export class ShellSettings {
           const targets = parseTargetsInput(value);
           if (!targets) {
             targetsInvalid = true;
-            issues.push({ inputId: id, message: "Enter valid JSON containing one to 32 named local, SSH, or command targets." });
+            issues.push({ inputId: id, message: "Use unique names and only fields for the selected type. SSH needs a host. A command needs an executable and exactly one {command}." });
+          } else if (Buffer.byteLength(JSON.stringify(targets)) > 65_536) {
+            issues.push({ inputId: id, message: "Keep targets below 64 KiB." });
           } else candidate.targets = targets;
         }
       } else if (id === "defaultTarget") {
@@ -378,7 +405,9 @@ export class ShellSettings {
     let handle;
     try {
       handle = await open(temp, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
-      await handle.writeFile(JSON.stringify({ version: 1, values }), "utf8");
+      const contents = JSON.stringify({ version: 1, values });
+      if (Buffer.byteLength(contents) > MAX_SETTINGS_FILE_BYTES) throw new Error("Shell settings exceed the size limit.");
+      await handle.writeFile(contents, "utf8");
       await handle.sync();
       await handle.close();
       handle = undefined;

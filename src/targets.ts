@@ -25,10 +25,13 @@ export function validateTarget(target: unknown): target is Target {
   }
 
   const value = target as Record<string, unknown>;
+  if (Object.values(value).some(field => typeof field === "string" && field.includes("\0"))) return false;
   const keys = (...allowed: string[]) => Object.keys(value).every(key => key === "type" || allowed.includes(key));
   switch (value.type) {
     case "local":
-      return keys("shell") && (value.shell === undefined || (typeof value.shell === "string" && value.shell.length > 0));
+      return keys("shell", "cwd") &&
+        (value.cwd === undefined || (typeof value.cwd === "string" && value.cwd.length > 0)) &&
+        (value.shell === undefined || (typeof value.shell === "string" && value.shell.length > 0));
     case "ssh":
       return (
         keys("host", "port", "identityFile", "cwd") &&
@@ -48,7 +51,7 @@ export function validateTarget(target: unknown): target is Target {
         value.argv.length === 0 ||
         typeof value.argv[0] !== "string" ||
         value.argv[0].length === 0 ||
-        !value.argv.every((part) => typeof part === "string") ||
+        !value.argv.every((part) => typeof part === "string" && !part.includes("\0")) ||
         (value.cwd !== undefined && (typeof value.cwd !== "string" || value.cwd.length === 0))
       ) {
         return false;
@@ -92,7 +95,8 @@ export function buildLaunch(
   switch (target.type) {
     case "local": {
       const shell = target.shell ?? (process.platform === "win32" ? "pwsh" : "bash");
-      const cwd = resolve(previousCwd ?? workspaceDir ?? process.cwd(), input.cwd ?? ".");
+      const initial = resolve(workspaceDir ?? process.cwd(), target.cwd ?? ".");
+      const cwd = resolve(previousCwd ?? initial, input.cwd ?? ".");
       const script = isPowerShell(shell)
         ? powerShellScript(input.command, join(dir, "cwd"))
         : posixLocalScript(input.command, join(dir, "cwd"));

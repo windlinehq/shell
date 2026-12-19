@@ -74,7 +74,8 @@ describe("buildLaunch", () => {
   });
 
   test("uses the prior local cwd unless an input cwd is explicit", () => {
-    const target: Target = { type: "local" };
+    const target: Target = { type: "local", cwd: "src" };
+    expect(buildLaunch(target, input("pwd"), "/workspace", undefined, "/job").cwd).toBe("/workspace/src");
     const prior = buildLaunch(target, input("pwd"), "/workspace", "/previous", "/job");
     const explicit = buildLaunch(target, input("pwd", { cwd: "/explicit" }), "/workspace", "/previous", "/job");
     expect(prior.cwd).toBe("/previous");

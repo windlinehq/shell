@@ -16,7 +16,8 @@
         "type": "object",
         "properties": {
           "type": { "const": "local" },
-          "shell": { "type": "string", "minLength": 1 }
+          "shell": { "type": "string", "minLength": 1 },
+          "cwd": { "type": "string", "minLength": 1 }
         },
         "required": ["type"],
         "additionalProperties": false

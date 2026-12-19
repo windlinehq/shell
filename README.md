@@ -47,7 +47,11 @@ cwd = "/workspace"
 - **SSH** uses the host's `ssh` client and configuration. You can also set `port` and `identityFile`. Set up authentication and host verification before running unattended commands. A PTY request adds `-tt`. The remote shell must accept POSIX syntax for directory and environment setup.
 - **Command** launches an argv array directly. Include exactly one `{command}` and optionally `{cwd}`. Each substitution stays inside its original argument. In the example, the shell inside the existing container evaluates the command. Use `-it` for a Docker target intended for PTY calls. A requested directory without a `{cwd}` placeholder and any environment overrides use a POSIX shell preamble.
 
-The Shell settings page supports live changes. Edit the targets as a JSON object keyed by target name. Changes apply to future calls and persist in plugin data. The standard settings permissions are `settings.providers.windline-shell.read` and `settings.providers.windline-shell.write`. Treat access to edit targets as access to execute commands.
+In **Shell → Execution targets**, add a named row and select Local, SSH or Command. Fill in only the fields for that type. For a Command target, add the executable and each argument as separate entries. Save the target list and default selection together. Existing target maps in startup configuration and saved overrides keep their original format.
+
+Every target has an optional **Default working directory** (`cwd`). A local target resolves relative defaults from the workspace. Later calls use the remembered directory until the session, workspace or target changes. A call can supply its own `cwd`. On SSH and Command targets the default applies to every call without a `cwd`.
+
+Changes apply to future calls and persist in plugin data. The standard settings permissions are `settings.providers.windline-shell.read` and `settings.providers.windline-shell.write`. Treat access to edit targets as access to execute commands.
 
 ## Model tools
 
