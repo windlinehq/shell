@@ -187,10 +187,11 @@ export async function writeJob(dir: string, data: string, eof: boolean): Promise
 }
 
 /** Ask the supervisor to terminate the command tree, then force-kill if it does not comply. */
-export async function killJob(dir: string): Promise<void> {
+export async function killJob(dir: string, onRequested?: () => void): Promise<void> {
   const file = paths(dir);
   if (await jobExit(dir)) return;
   writeFileSync(file.kill, `${Date.now()}\n`);
+  onRequested?.();
 
   const exit = await waitForExit(dir, KILL_GRACE_MS + 750);
   if (exit) return;

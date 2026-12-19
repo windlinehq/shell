@@ -86,6 +86,8 @@ Turn off **Notify Agent when background jobs finish** or set `notifyOnCompletion
 
 With notifications on, a yielded call returns `backgroundJobId`. On exit the plugin emits `tools@1:ToolJobFinished` with the ID, status and exit code. Agent matches that ID to the original provider and session. The internal notification carries no command text or output. The model can retrieve output with the process tools. If Windline is stopped, delivery waits until the supervisor's exit record is reconciled on a subsequent start.
 
+Stopping a running job with `process_kill` suppresses its completion notification. The job remains available to poll and inspect. Jobs that exit on their own, fail or time out still notify Agent.
+
 ## Development
 
 Install the sibling Core and Agent dependencies and build Core's SDK. Run `bun install --frozen-lockfile`, `bun run typecheck` and `bun test`. The integration test loads Core, Agent and Shell in a temporary home with simulated inference.

@@ -13,7 +13,7 @@ type Row = {
   id: string; scope: string; target: string; started: number; cursor: number;
   background: number; notified: number; exit: string | null; killed: number; interactive: number;
 };
-type Result = ToolResult & { backgroundJobId?: string; jobId?: string };
+type Result = ToolResult & { backgroundJobId?: string; stoppedBackgroundJobId?: string; jobId?: string };
 const text = (value: string): Result => ({ content: [{ type: "text", text: value }] });
 export function invalid(message: string): Result {
   return { ...text(message), isError: true, errorCode: "TOOL_INVALID_INPUT" };
@@ -204,8 +204,12 @@ export class Jobs {
       await writeJob(dir, input.data ?? "", !!input.eof);
       return text(`Input sent to job ${job.id}.`);
     }
-    this.db.query("UPDATE jobs SET killed=1 WHERE id=?").run(job.id);
-    await killJob(dir);
-    return text(`Stop requested for job ${job.id}.`);
+    let requested = false;
+    await killJob(dir, () => {
+      // Mute delivery as soon as the stop is requested, before waiting for exit.
+      requested = this.db.query("UPDATE jobs SET killed=1, notified=1 WHERE id=? AND exit IS NULL").run(job.id).changes > 0;
+    });
+    if (!requested) return invalid("Job already finished.");
+    return { ...text(`Stop requested for job ${job.id}.`), stoppedBackgroundJobId: job.id };
   }
 }

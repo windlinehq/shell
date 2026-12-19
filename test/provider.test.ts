@@ -113,9 +113,24 @@ test.skipIf(process.platform === "win32")("cancelling a shell call or killing a 
   expect(f.events).toEqual([]);
   const { backgroundJobId: jobId } = await f.call("shell", { command: "sleep 10", yieldMs: 0 });
   expect(jobId).toBeTruthy();
-  expect((await f.call("process_kill", { jobId })).isError).not.toBe(true);
+  const stopped = await f.call("process_kill", { jobId });
+  expect(stopped.isError).not.toBe(true);
+  await f.restart();
   expect(output(await f.call("process_poll", { jobId, waitMs: 3000 }))).toContain("killed");
+  await Bun.sleep(350);
+  expect(f.events).toEqual([]);
+  expect(stopped).toMatchObject({ stoppedBackgroundJobId: jobId });
 }, 15000);
+
+test.skipIf(process.platform === "win32")("a failed job still notifies Agent if a stop arrives too late", async () => {
+  await using f = await fixture();
+  const { backgroundJobId: jobId } = await f.call("shell", { command: "sleep 0.2; exit 7", yieldMs: 0 });
+  expect(jobId).toBeTruthy();
+  expect(output(await f.call("process_poll", { jobId, waitMs: 3000 }))).toContain("exit 7");
+  expect((await f.call("process_kill", { jobId })).isError).toBe(true);
+  await Bun.sleep(350);
+  expect(f.events).toEqual([{ jobId, status: "exited", exitCode: 7 }]);
+});
 
 test.skipIf(process.platform === "win32")("a tool deadline cancels foreground work, a job deadline survives yield", async () => {
   await using f = await fixture();

@@ -14,7 +14,7 @@ async function install(home: string, repo: string) {
   await symlink(join(source, "node_modules"), join(dest, "node_modules"), "dir");
 }
 
-test("a yielded job interrupts inference once through Core and Agent, a quick command stays silent", async () => {
+test("only a yielded job that finishes on its own interrupts inference through Core and Agent", async () => {
   await using tmp = await mkdtempDisposable(join(tmpdir(), "shell-agent-"));
   const home = tmp.path;
   await install(home, "agent");
@@ -79,6 +79,15 @@ test("a yielded job interrupts inference once through Core and Agent, a quick co
     const short = await bridge.call("short", "shell", { command: "echo quick" }, opts.signal!);
     expect(JSON.stringify(short)).toContain("quick");
     expect(events).toEqual([]);
+    const running = await bridge.call("start", "shell", {
+      command: process.platform === "win32" ? "Start-Sleep -Seconds 10" : "sleep 10",
+      yieldMs: 0,
+    }, opts.signal!) as ToolResult & { backgroundJobId?: string };
+    expect(running.backgroundJobId).toBeTruthy();
+    const stopped = await bridge.call("stop", "tool_call", {
+      name: "windline-shell/process_kill", arguments: { jobId: running.backgroundJobId },
+    }, opts.signal!);
+    expect(stopped.isError).not.toBe(true);
     const long = await bridge.call("long", "shell", {
       command: process.platform === "win32" ? "Start-Sleep -Seconds 1; echo private-output" : "sleep 1; echo private-output",
       yieldMs: 100,
