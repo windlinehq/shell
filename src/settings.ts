@@ -17,6 +17,7 @@ import type { ShellConfig, Target } from "./types.js";
 const DEFAULT_CONFIG: ShellConfig = {
   targets: { local: { type: "local" } },
   defaultTarget: "local",
+  notifyOnCompletion: true,
   yieldMs: 15_000,
   timeoutMs: 0,
   maxOutputBytes: 32_768,
@@ -29,7 +30,7 @@ const MAX_SETTINGS_FILE_BYTES = 131_072;
 const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 const MAX_LOG_RETENTION_DAYS = 3_650;
 const MAX_TIMEOUT_MS = 2_147_483_647;
-const SETTING_IDS = ["targets", "defaultTarget", "yieldMs", "timeoutMs", "maxOutputBytes", "logRetentionDays", "pty"] as const;
+const SETTING_IDS = ["targets", "defaultTarget", "notifyOnCompletion", "yieldMs", "timeoutMs", "maxOutputBytes", "logRetentionDays", "pty"] as const;
 type SettingId = typeof SETTING_IDS[number];
 type RuntimeOverrides = Partial<ShellConfig>;
 
@@ -99,6 +100,7 @@ function configuredDefaults(config: PluginContext["config"]): ShellConfig {
   return {
     targets,
     defaultTarget,
+    notifyOnCompletion: typeof config.notifyOnCompletion === "boolean" ? config.notifyOnCompletion : DEFAULT_CONFIG.notifyOnCompletion,
     yieldMs: isIntegerInRange(config.yieldMs, 0, 600_000) ? config.yieldMs : DEFAULT_CONFIG.yieldMs,
     timeoutMs: isIntegerInRange(config.timeoutMs, 0, MAX_TIMEOUT_MS) ? config.timeoutMs : DEFAULT_CONFIG.timeoutMs,
     maxOutputBytes: isIntegerInRange(config.maxOutputBytes, 1, MAX_OUTPUT_BYTES) ? config.maxOutputBytes : DEFAULT_CONFIG.maxOutputBytes,
@@ -121,6 +123,7 @@ function validFullConfig(value: ShellConfig): boolean {
     && isIntegerInRange(value.timeoutMs, 0, MAX_TIMEOUT_MS)
     && isIntegerInRange(value.maxOutputBytes, 1, MAX_OUTPUT_BYTES)
     && isIntegerInRange(value.logRetentionDays, 0, MAX_LOG_RETENTION_DAYS)
+    && typeof value.notifyOnCompletion === "boolean"
     && typeof value.pty === "boolean";
 }
 
@@ -154,9 +157,10 @@ function parseStoredOverrides(value: unknown, startup: ShellConfig): RuntimeOver
     if (!isIntegerInRange(value.logRetentionDays, 0, MAX_LOG_RETENTION_DAYS)) throw new Error("Invalid Shell settings file.");
     parsed.logRetentionDays = value.logRetentionDays;
   }
-  if (Object.hasOwn(value, "pty")) {
-    if (typeof value.pty !== "boolean") throw new Error("Invalid Shell settings file.");
-    parsed.pty = value.pty;
+  for (const key of ["pty", "notifyOnCompletion"] as const) {
+    if (!Object.hasOwn(value, key)) continue;
+    if (typeof value[key] !== "boolean") throw new Error("Invalid Shell settings file.");
+    parsed[key] = value[key];
   }
   const effective: ShellConfig = { ...startup, ...parsed, targets: parsed.targets ?? startup.targets };
   if (!validFullConfig(effective)) throw new Error("Invalid Shell settings file.");
@@ -262,6 +266,12 @@ export class ShellSettings {
             default: this.startup.yieldMs, minMs: 0, maxMs: 600_000,
           },
           {
+            kind: "input", id: "notifyOnCompletion", label: "Notify Agent when background jobs finish", type: "boolean", mode: "live",
+            description: "For new commands that yield, interrupt the session or start a turn on completion. Turn off to poll jobs manually.",
+            ...(values.notifyOnCompletion === undefined ? {} : { value: values.notifyOnCompletion }),
+            default: this.startup.notifyOnCompletion,
+          },
+          {
             kind: "input", id: "timeoutMs", label: "Command timeout", type: "duration", mode: "live",
             description: "Maximum command runtime. Set to 0 for no timeout.",
             ...(values.timeoutMs === undefined ? {} : { value: values.timeoutMs }),
@@ -334,9 +344,9 @@ export class ShellSettings {
         if (value === undefined) candidate.logRetentionDays = this.startup.logRetentionDays;
         else if (isIntegerInRange(value, 0, MAX_LOG_RETENTION_DAYS)) candidate.logRetentionDays = value;
         else issues.push({ inputId: id, message: `Use a whole number from 0 to ${MAX_LOG_RETENTION_DAYS} days.` });
-      } else if (id === "pty") {
-        if (value === undefined) candidate.pty = this.startup.pty;
-        else if (typeof value === "boolean") candidate.pty = value;
+      } else if (id === "pty" || id === "notifyOnCompletion") {
+        if (value === undefined) candidate[id] = this.startup[id];
+        else if (typeof value === "boolean") candidate[id] = value;
         else issues.push({ inputId: id, message: "Choose true or false." });
       }
     }
@@ -366,15 +376,15 @@ export class ShellSettings {
       else if (id === "timeoutMs" && isIntegerInRange(value, 0, MAX_TIMEOUT_MS)) next.timeoutMs = value;
       else if (id === "maxOutputBytes" && isIntegerInRange(value, 1, MAX_OUTPUT_BYTES)) next.maxOutputBytes = value;
       else if (id === "logRetentionDays" && isIntegerInRange(value, 0, MAX_LOG_RETENTION_DAYS)) next.logRetentionDays = value;
-      else if (id === "pty" && typeof value === "boolean") next.pty = value;
+      else if ((id === "pty" || id === "notifyOnCompletion") && typeof value === "boolean") next[id] = value;
       else throw new Error("Invalid Shell setting value.");
     }
     const effective: ShellConfig = { ...this.startup, ...next, targets: next.targets ?? this.startup.targets };
     if (!validFullConfig(effective)) throw new Error("Invalid Shell settings combination.");
     await this.writeOverrides(next);
     this.overrides = next;
-    if (["defaultTarget", "targets", "yieldMs"].some(key => Object.hasOwn(patch, key))) {
-      // The catalog exposes the configured target names and timing defaults.
+    if (["defaultTarget", "targets", "yieldMs", "notifyOnCompletion"].some(key => Object.hasOwn(patch, key))) {
+      // The catalog exposes the configured targets, timing defaults and completion behavior.
       await this.context.emit("tools@1", "ToolsChanged", {
         provider: this.context.name, reason: "updated", added: [], removed: [],
       }, undefined, { editableFields: [] }).catch(() => {});

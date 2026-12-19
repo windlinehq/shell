@@ -11,9 +11,9 @@ import type { Exit, ShellConfig } from "./types.js";
 
 type Row = {
   id: string; scope: string; target: string; started: number; cursor: number;
-  background: number; exit: string | null; killed: number; interactive: number;
+  background: number; notified: number; exit: string | null; killed: number; interactive: number;
 };
-type Result = ToolResult & { backgroundJobId?: string };
+type Result = ToolResult & { backgroundJobId?: string; jobId?: string };
 const text = (value: string): Result => ({ content: [{ type: "text", text: value }] });
 export function invalid(message: string): Result {
   return { ...text(message), isError: true, errorCode: "TOOL_INVALID_INPUT" };
@@ -74,11 +74,11 @@ export class Jobs {
   }
 
   private async check() {
-    const rows = this.db.query("SELECT * FROM jobs WHERE background=1 AND notified=0").all() as Row[];
+    const rows = this.db.query("SELECT * FROM jobs WHERE background=1 AND (notified=0 OR exit IS NULL)").all() as Row[];
     for (const job of rows) {
       if (this.stopped) return;
       const exit = await this.refresh(job);
-      if (!exit || this.stopped) continue;
+      if (!exit || job.notified || this.stopped) continue;
       if (!this.context.scopes.providers("agent@1").length) continue;
       // One process claims delivery at a time, even if a CLI and daemon share the database.
       const claimed = this.db.query("UPDATE jobs SET notify_after=? WHERE id=? AND notified=0 AND notify_after<=?")
@@ -158,8 +158,12 @@ export class Jobs {
         const result = await this.report(job, exit, config.maxOutputBytes);
         signal.throwIfAborted();
         if (!exit) {
-          this.db.query("UPDATE jobs SET background=1, notified=? WHERE id=?").run(req.sessionId ? 0 : 1, id);
-          result.backgroundJobId = id;
+          const notify = config.notifyOnCompletion;
+          this.db.query("UPDATE jobs SET background=1, notified=? WHERE id=?").run(notify && req.sessionId ? 0 : 1, id);
+          // Agent registers backgroundJobId until it receives ToolJobFinished.
+          // Muted jobs remain pollable without leaving a pending registration.
+          if (notify) result.backgroundJobId = id;
+          else result.jobId = id;
         }
         return result;
       } catch (error) {

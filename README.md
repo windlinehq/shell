@@ -1,6 +1,6 @@
 # @windline/shell
 
-Windline Shell provides `tools@1` and `settings@1`. It runs commands locally, over SSH, or through an executable and argument template. A command that finishes within 15 seconds returns its output and exit status directly. A longer command returns a job ID and its output so far. When the job ends, Agent interrupts the originating session or starts a turn if it is idle.
+Windline Shell provides `tools@1` and `settings@1`. It runs commands locally, over SSH, or through an executable and argument template. A command that finishes within 15 seconds returns its output and exit status directly. A longer command returns a job ID and its output so far. By default when the job ends, Agent interrupts the originating session or starts a turn if it is idle.
 
 ## Install
 
@@ -23,6 +23,7 @@ The default configuration has one target named `local`. A configured target map 
 [windline-shell]
 defaultTarget = "local"
 yieldMs = 15000
+notifyOnCompletion = true
 timeoutMs = 0
 pty = false
 maxOutputBytes = 32768
@@ -74,7 +75,9 @@ Request `pty: true` for interactive terminal programs on Linux and macOS. Use `s
 
 Each job runs under a separate Bun supervisor. Linux uses an independent systemd user scope when available. Other hosts use a detached process, which can survive a plugin restart but can be terminated by a service manager that stops the entire process group. The plugin stores job and call records in SQLite and combined stdout and stderr in the job directory. Finished logs expire after 14 days by default. The output limit bounds individual responses, so plan disk space for the full log.
 
-A yielded call returns `backgroundJobId`. On exit the plugin emits `tools@1:ToolJobFinished` with the ID, status and exit code. Agent matches that ID to the original provider and session. The internal notification carries no command text or output. The model can retrieve output with the process tools. If Windline is stopped, delivery waits until the supervisor's exit record is reconciled on a subsequent start.
+Turn off **Notify Agent when background jobs finish** or set `notifyOnCompletion = false` to poll new jobs manually. This choice is recorded when a command starts. A muted job returns `jobId` and includes its ID in the text result. It remains available through the process tools after a restart.
+
+With notifications on, a yielded call returns `backgroundJobId`. On exit the plugin emits `tools@1:ToolJobFinished` with the ID, status and exit code. Agent matches that ID to the original provider and session. The internal notification carries no command text or output. The model can retrieve output with the process tools. If Windline is stopped, delivery waits until the supervisor's exit record is reconciled on a subsequent start.
 
 ## Development
 

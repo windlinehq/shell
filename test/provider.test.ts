@@ -13,7 +13,7 @@ async function fixture() {
   const events: unknown[] = [];
   const config: ShellConfig = {
     targets: { local: { type: "local" }, wrapper: { type: "command", argv: ["sh", "-c", "{command}"] } },
-    defaultTarget: "local", pty: false, yieldMs: 3000, timeoutMs: 8000, logRetentionDays: 14, maxOutputBytes: 1024,
+    defaultTarget: "local", notifyOnCompletion: true, pty: false, yieldMs: 3000, timeoutMs: 8000, logRetentionDays: 14, maxOutputBytes: 1024,
   };
   const context = {
     name: "windline-shell", dataDir: temp.path, log() {}, permissions: { check: () => ({ allowed: false }) },
@@ -24,7 +24,7 @@ async function fixture() {
   const call = async (name: string, input: unknown, overrides: Partial<ToolInvocationRequest> = {}) =>
     await provider.scope.invokeTool(caller, {
       callId: crypto.randomUUID(), sessionId: "a", ownerUserId: "owner", workspaceDir: temp.path, name, input, ...overrides,
-    }) as ToolResult & { backgroundJobId?: string };
+    }) as ToolResult & { backgroundJobId?: string; jobId?: string };
   return {
     call, events, config, dir: temp.path, get scope() { return provider.scope; },
     async restart() { await provider.close(); provider = new ShellProvider(context, () => config); },
@@ -125,4 +125,20 @@ test.skipIf(process.platform === "win32")("a tool deadline cancels foreground wo
   expect(ended.errorCode).toBe("TOOL_TIMEOUT");
   await Bun.sleep(350);
   expect(f.events).toMatchObject([{ jobId, status: "timed_out" }]);
+});
+
+test.skipIf(process.platform === "win32")("muted jobs remain pollable without waking Agent after a restart", async () => {
+  await using f = await fixture();
+  f.config.notifyOnCompletion = false;
+  expect((await f.scope.getTool(caller, "shell"))?.description).toContain("Poll yielded jobs");
+  const started = await f.call("shell", { command: "sleep 0.35; echo done", yieldMs: 0 });
+  expect(started.jobId).toBeTruthy();
+  expect(output(started)).toContain(started.jobId!);
+  expect(started.backgroundJobId).toBeUndefined();
+  f.config.notifyOnCompletion = true;
+  await f.restart();
+  const result = await f.call("process_poll", { jobId: started.jobId, waitMs: 3000 });
+  expect(output(result)).toContain("done");
+  await Bun.sleep(400);
+  expect(f.events).toEqual([]);
 });

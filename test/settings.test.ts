@@ -66,6 +66,7 @@ test("uses configurable defaults and returns isolated live config", async () => 
       pty: true,
     }));
     expect(settings.current()).toEqual({
+      notifyOnCompletion: true,
       targets: { remote: { type: "ssh", host: "builder.example" } },
       defaultTarget: "remote",
       yieldMs: 0,

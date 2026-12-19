@@ -67,6 +67,7 @@ export function specs(config: ShellConfig): ToolSpec[] {
     if (spec.name === "shell") {
       const targets = Object.keys(config.targets);
       copy.description += ` Targets: ${targets.join(", ")}. Default: ${config.defaultTarget}. Yields after ${config.yieldMs} ms by default.`;
+      if (!config.notifyOnCompletion) copy.description += " Completion notifications are off. Poll yielded jobs for results.";
       const properties = copy.inputSchema.properties as Record<string, unknown>;
       properties.target = { type: "string", enum: targets, default: config.defaultTarget };
     }

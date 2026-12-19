@@ -67,6 +67,7 @@
         "additionalProperties": { "$ref": "#/$defs/target" }
       },
       "defaultTarget": { "type": "string", "minLength": 1, "maxLength": 64 },
+      "notifyOnCompletion": { "type": "boolean" },
       "yieldMs": { "type": "integer", "minimum": 0, "maximum": 600000 },
       "timeoutMs": { "type": "integer", "minimum": 0, "maximum": 2147483647, "description": "0 means no command timeout." },
       "maxOutputBytes": { "type": "integer", "minimum": 1, "maximum": 16777216 },
