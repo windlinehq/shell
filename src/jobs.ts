@@ -174,13 +174,18 @@ export class Jobs {
         throw error;
       }
     }
+    // Keep cwd history per target and workspace, but let a moved session manage
+    // its existing processes. Old rows already store this tuple in scope.
+    const match = req.sessionId
+      ? "json_extract(scope, '$[0]', '$[1]', '$[2]') = json_extract(?, '$[0]', '$[1]', '$[2]')"
+      : "scope=?";
     if (name === "process_list") {
-      const rows = this.db.query("SELECT * FROM jobs WHERE scope=? ORDER BY started DESC, rowid DESC LIMIT ?")
+      const rows = this.db.query(`SELECT * FROM jobs WHERE ${match} ORDER BY started DESC, rowid DESC LIMIT ?`)
         .all(scope, input.limit ?? 30) as Row[];
       const lines = await Promise.all(rows.map(async job => summary(job, await this.refresh(job))));
       return text(lines.join("\n") || "No shell jobs.");
     }
-    const job = this.db.query("SELECT * FROM jobs WHERE id=? AND scope=?").get(input.jobId, scope) as Row | null;
+    const job = this.db.query(`SELECT * FROM jobs WHERE id=? AND ${match}`).get(input.jobId, scope) as Row | null;
     if (!job) return invalid("Unknown job in this session.");
     const dir = join(this.root, job.id);
     if (name === "process_log") {

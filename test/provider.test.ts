@@ -77,7 +77,10 @@ test.skipIf(process.platform === "win32")("tracks jobs across restart, bounds ou
   await f.restart();
   expect(output(await f.call("process_list", {}))).toContain(jobId);
   expect((await f.call("process_log", { jobId }, { sessionId: "other" })).isError).toBe(true);
-  const result = await f.call("process_poll", { jobId, waitMs: 3000 });
+  const moved = { projectId: "new", workspaceDir: join(f.dir, "new") };
+  expect(output(await f.call("process_list", {}, moved))).toContain(jobId);
+  expect((await f.call("process_log", { jobId }, { ...moved, ownerUserId: "other" })).isError).toBe(true);
+  const result = await f.call("process_poll", { jobId, waitMs: 3000 }, moved);
   expect(output(result)).toContain("exit 0");
   expect(output(result)).toContain("omitted");
   expect(output(result)).toContain("end");

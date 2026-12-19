@@ -72,7 +72,7 @@ Changes apply to future calls and persist in plugin data. The standard settings 
 | `process_write` | `jobId`, `data` and/or `eof` |
 | `process_kill` | `jobId` to stop the local process tree |
 
-Only `shell` is eager. Use `tool_search` or call a known tool through `tool_call`, for example `{"name":"windline-shell/process_poll","arguments":{"jobId":"…","waitMs":500}}`. Process tools operate on jobs in the calling plugin's session and workspace.
+Only `shell` is eager. Use `tool_search` or call a known tool through `tool_call`, for example `{"name":"windline-shell/process_poll","arguments":{"jobId":"…","waitMs":500}}`. Process tools operate on jobs in the calling plugin's session for the same owner, even after a project move. Existing processes keep their original working directories.
 
 Set `yieldMs` to zero to return immediately after launch. The independent `timeoutMs` controls the command's lifetime, with zero meaning unlimited. A caller can also cancel an in-flight invocation. After it yields, use `process_kill` to stop the job. Stopping an SSH or container client cannot guarantee that every remote process stops.
 
