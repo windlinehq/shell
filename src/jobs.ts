@@ -1,14 +1,19 @@
 import { Database } from "bun:sqlite";
+import { watch, type FSWatcher } from "node:fs";
 import { mkdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 import type { PluginContext, ToolInvocationRequest, ToolResult } from "@windline/sdk";
 import type { Input, ToolName } from "./catalog.js";
 import { resolveEnvironment } from "./config.js";
+import { createDirWake } from "./job-files.js";
 import { readOutput } from "./output.js";
 import { jobExit, killJob, startJob, writeJob } from "./runner.js";
 import { buildLaunch } from "./targets.js";
 import type { Exit, ShellConfig } from "./types.js";
+
+const ACTIVE_RECONCILE_MS = 250;
+const IDLE_RECONCILE_MS = 1000;
+const WAIT_FALLBACK_MS = 250;
 
 type Row = {
   id: string; scope: string; target: string; started: number; cursor: number;
@@ -31,8 +36,10 @@ function summary(job: Row, exit: Exit | null) {
 
 export class Jobs {
   private readonly root: string;
-  private readonly timer: ReturnType<typeof setInterval>;
+  private readonly bgWatchers = new Map<string, FSWatcher>();
+  private timer?: ReturnType<typeof setTimeout>;
   private checking?: Promise<void>;
+  private recheckNeeded = false;
   private stopped = false;
   private nextCleanup = 0;
 
@@ -46,18 +53,91 @@ export class Jobs {
       );
       CREATE INDEX IF NOT EXISTS job_history ON jobs(scope,target,started);
       CREATE INDEX IF NOT EXISTS pending_jobs ON jobs(background,notified);
+      CREATE INDEX IF NOT EXISTS jobs_session ON jobs(json_extract(scope, '$[0]', '$[1]', '$[2]'), started);
+      CREATE INDEX IF NOT EXISTS jobs_finished_at ON jobs(json_extract(exit,'$.finishedAt'));
     `);
-    this.timer = setInterval(() => {
-      this.checking ??= this.check().catch(() => {
-        if (!this.stopped) context.log("Shell job reconciliation failed. Will retry.");
-      }).finally(() => { this.checking = undefined; });
-    }, 250);
+    this.scheduleNext(ACTIVE_RECONCILE_MS);
+  }
+
+  private scheduleNext(ms: number) {
+    if (this.stopped) return;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      this.triggerCheck();
+    }, ms);
     this.timer.unref();
+  }
+
+  private triggerCheck() {
+    if (this.stopped) return;
+    if (this.checking) {
+      this.recheckNeeded = true;
+      return;
+    }
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+    let hasPending = false;
+    this.checking = this.check()
+      .then((pending) => { hasPending = pending; })
+      .catch(() => {
+        hasPending = true;
+        if (!this.stopped) this.context.log("Shell job reconciliation failed. Will retry.");
+      })
+      .finally(() => {
+        this.checking = undefined;
+        if (this.stopped) return;
+        if (this.recheckNeeded) {
+          this.recheckNeeded = false;
+          this.triggerCheck();
+        } else {
+          this.scheduleNext(hasPending ? ACTIVE_RECONCILE_MS : IDLE_RECONCILE_MS);
+        }
+      });
+  }
+
+  private watchBackgroundJob(id: string) {
+    if (this.stopped || this.bgWatchers.has(id)) return;
+    try {
+      const watcher = watch(join(this.root, id), { persistent: false }, () => this.triggerCheck());
+      watcher.on("error", () => {
+        this.unwatchBackgroundJob(id);
+        this.triggerCheck();
+      });
+      this.bgWatchers.set(id, watcher);
+    } catch {
+      // Fallback timer handles reconciliation if watch fails.
+    }
+  }
+
+  private unwatchBackgroundJob(id: string) {
+    const watcher = this.bgWatchers.get(id);
+    if (!watcher) return;
+    this.bgWatchers.delete(id);
+    try {
+      watcher.close();
+    } catch {
+      // Ignore close errors.
+    }
   }
 
   async close() {
     this.stopped = true;
-    clearInterval(this.timer);
+    this.recheckNeeded = false;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+    for (const watcher of this.bgWatchers.values()) {
+      try {
+        watcher.close();
+      } catch {
+        // Ignore close errors.
+      }
+    }
+    this.bgWatchers.clear();
     await this.checking;
   }
 
@@ -74,42 +154,72 @@ export class Jobs {
     return exit;
   }
 
-  private async check() {
+  private async check(): Promise<boolean> {
     const rows = this.db.query("SELECT * FROM jobs WHERE background=1 AND (notified=0 OR exit IS NULL)").all() as Row[];
+    const runningIds = new Set<string>();
+    let hasPending = false;
     for (const job of rows) {
-      if (this.stopped) return;
+      if (this.stopped) return false;
       const exit = await this.refresh(job);
-      if (!exit || job.notified || this.stopped) continue;
-      if (!this.context.scopes.providers("agent@1").length) continue;
+      if (!exit) {
+        runningIds.add(job.id);
+        this.watchBackgroundJob(job.id);
+        hasPending = true;
+        continue;
+      }
+      this.unwatchBackgroundJob(job.id);
+      if (job.notified || this.stopped) continue;
+      if (!this.context.scopes.providers("agent@1").length) {
+        hasPending = true;
+        continue;
+      }
       // One process claims delivery at a time, even if a CLI and daemon share the database.
       const claimed = this.db.query("UPDATE jobs SET notify_after=? WHERE id=? AND notified=0 AND notify_after<=?")
         .run(Date.now() + 30000, job.id, Date.now());
-      if (!claimed.changes) continue;
+      if (!claimed.changes) {
+        hasPending = true;
+        continue;
+      }
       const result = await this.context.emit("tools@1", "ToolJobFinished", {
         jobId: job.id, status: status(job, exit), exitCode: exit.code,
       }, undefined, { editableFields: [] });
       if (!result.errors.length || result.cancelled) this.db.query("UPDATE jobs SET notified=1 WHERE id=?").run(job.id);
+      else hasPending = true;
     }
-    if (Date.now() < this.nextCleanup) return;
+    for (const id of [...this.bgWatchers.keys()]) {
+      if (!runningIds.has(id)) this.unwatchBackgroundJob(id);
+    }
+    if (Date.now() < this.nextCleanup) return hasPending;
     this.nextCleanup = Date.now() + 3600000;
     const before = Date.now() - this.config().logRetentionDays * 86400000;
     const expired = this.db.query("SELECT id FROM jobs WHERE json_extract(exit,'$.finishedAt') < ?").all(before) as { id: string }[];
     for (const { id } of expired) {
-      if (this.stopped) return;
+      if (this.stopped) return false;
+      this.unwatchBackgroundJob(id);
       await rm(join(this.root, id), { recursive: true, force: true });
       this.db.query("DELETE FROM jobs WHERE id=?").run(id);
     }
     this.db.query("DELETE FROM calls WHERE finished < ?").run(before);
+    return hasPending;
   }
 
   private async wait(job: Row, waitMs: number, signal: AbortSignal): Promise<Exit | null> {
     const until = Date.now() + waitMs;
-    while (true) {
-      signal.throwIfAborted();
-      const exit = await this.refresh(job);
-      const remaining = until - Date.now();
-      if (exit || remaining <= 0) return exit;
-      await delay(Math.min(50, remaining), undefined, { signal });
+    signal.throwIfAborted();
+    const initial = await this.refresh(job);
+    if (initial || until - Date.now() <= 0) return initial;
+    const waiter = createDirWake(join(this.root, job.id));
+    try {
+      while (true) {
+        signal.throwIfAborted();
+        waiter.clear();
+        const exit = await this.refresh(job);
+        const remaining = until - Date.now();
+        if (exit || remaining <= 0) return exit;
+        await waiter.wait(Math.min(WAIT_FALLBACK_MS, remaining), signal);
+      }
+    } finally {
+      waiter.close();
     }
   }
 
@@ -160,7 +270,9 @@ export class Jobs {
         throw error;
       }
       this.db.query("INSERT INTO jobs(id,scope,target,started,interactive) VALUES(?,?,?,?,?)").run(id, scope, target, started, +stdin);
-      const job = this.db.query("SELECT * FROM jobs WHERE id=?").get(id) as Row;
+      const job: Row = {
+        id, scope, target, started, cursor: 0, background: 0, notified: 0, exit: null, killed: 0, interactive: +stdin,
+      };
       try {
         const exit = await this.wait(job, Math.max(0, (input.yieldMs ?? config.yieldMs) - (Date.now() - started)), signal);
         const result = await this.report(job, exit, config.maxOutputBytes);
@@ -168,6 +280,8 @@ export class Jobs {
         if (!exit) {
           const notify = config.notifyOnCompletion;
           this.db.query("UPDATE jobs SET background=1, notified=? WHERE id=?").run(notify && req.sessionId ? 0 : 1, id);
+          this.watchBackgroundJob(id);
+          this.triggerCheck();
           // Agent registers backgroundJobId until it receives ToolJobFinished.
           // Muted jobs remain pollable without leaving a pending registration.
           if (notify) result.backgroundJobId = id;
@@ -215,6 +329,7 @@ export class Jobs {
       // Mute delivery as soon as the stop is requested, before waiting for exit.
       requested = this.db.query("UPDATE jobs SET killed=1, notified=1 WHERE id=? AND exit IS NULL").run(job.id).changes > 0;
     });
+    this.unwatchBackgroundJob(job.id);
     if (!requested) return invalid("Job already finished.");
     return { ...text(`Stop requested for job ${job.id}.`), stoppedBackgroundJobId: job.id };
   }

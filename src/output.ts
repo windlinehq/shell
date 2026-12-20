@@ -11,7 +11,7 @@ export async function readOutput(dir: string, offset: number, limit: number, pag
     const { size } = await file.stat();
     const start = Math.min(offset, size);
     const read = async (position: number, count: number) => {
-      const buffer = Buffer.alloc(count);
+      const buffer = Buffer.allocUnsafe(count);
       const { bytesRead } = await file.read(buffer, 0, count, position);
       return buffer.subarray(0, bytesRead).toString();
     };
@@ -21,7 +21,8 @@ export async function readOutput(dir: string, offset: number, limit: number, pag
     }
     const head = Math.min(2048, Math.floor(limit / 4));
     const tail = limit - head;
-    const output = await read(start, head) + `\n[… ${size - start - limit} bytes omitted. Use process_log …]\n` + await read(size - tail, tail);
+    const [headText, tailText] = await Promise.all([read(start, head), read(size - tail, tail)]);
+    const output = headText + `\n[… ${size - start - limit} bytes omitted. Use process_log …]\n` + tailText;
     return { output, nextOffset: size, size };
   } finally { await file.close(); }
 }

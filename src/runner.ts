@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import {
   appendFileSync,
   existsSync,
@@ -6,14 +6,21 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { access, readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { atomicWrite, identity, paths } from "./job-files.js";
+import { atomicWrite, atomicWriteAsync, createDirWake, identityAsync, paths } from "./job-files.js";
 import type { Exit, Launch } from "./types";
 
 const SUPERVISOR = join(import.meta.dir, "supervisor.ts");
 const START_TIMEOUT_MS = 10_000;
 const KILL_GRACE_MS = 1_000;
-const POLL_MS = 25;
+const FALLBACK_POLL_MS = 250;
+
+type CachedJobMeta = {
+  pid: number;
+  expectedIdentity: string | null;
+};
+const jobMetaCache = new Map<string, CachedJobMeta>();
 
 function removeIfExists(path: string): void {
   try {
@@ -23,9 +30,18 @@ function removeIfExists(path: string): void {
   }
 }
 
-function parseExit(path: string): Exit | null {
+async function existsAsync(path: string): Promise<boolean> {
   try {
-    const value = JSON.parse(readFileSync(path, "utf8")) as Exit;
+    await access(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function validateExit(raw: string): Exit | null {
+  try {
+    const value = JSON.parse(raw) as Exit;
     if (typeof value.finishedAt !== "number" || !(value.code === null || typeof value.code === "number")) {
       return null;
     }
@@ -35,9 +51,34 @@ function parseExit(path: string): Exit | null {
   }
 }
 
+function parseExit(path: string): Exit | null {
+  try {
+    return validateExit(readFileSync(path, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+async function parseExitAsync(path: string): Promise<Exit | null> {
+  try {
+    return validateExit(await readFile(path, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
 function readPid(path: string): number | null {
   try {
     const pid = Number(readFileSync(path, "utf8").trim());
+    return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
+async function readPidAsync(path: string): Promise<number | null> {
+  try {
+    const pid = Number((await readFile(path, "utf8")).trim());
     return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
   } catch {
     return null;
@@ -59,25 +100,61 @@ async function waitFor(ms: number): Promise<void> {
 
 async function waitForExit(dir: string, timeoutMs: number): Promise<Exit | null> {
   const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const exit = await jobExit(dir);
-    if (exit) return exit;
-    await waitFor(POLL_MS);
+  const initial = await jobExit(dir);
+  if (initial || Date.now() >= deadline) return initial;
+  const waiter = createDirWake(dir);
+  try {
+    while (Date.now() < deadline) {
+      waiter.clear();
+      const exit = await jobExit(dir);
+      if (exit) return exit;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      await waiter.wait(Math.min(FALLBACK_POLL_MS, remaining));
+    }
+    return jobExit(dir);
+  } finally {
+    waiter.close();
   }
-  return jobExit(dir);
 }
 
 // A separate user scope survives a restart that kills the Core service cgroup.
 // Probe with a harmless command first. Never retry a real launch on failure.
-let scopeRunner: string | null | undefined;
-function supervisorCommand(dir: string): [string, string[]] {
-  const argv = [process.execPath, SUPERVISOR, dir];
-  if (scopeRunner === undefined) {
-    const runner = process.platform === "linux" && Bun.which("systemd-run");
-    scopeRunner = runner && spawnSync(runner, ["--user", "--scope", "--quiet", "--", "/bin/true"],
-      { stdio: "ignore", timeout: 1500 }).status === 0 ? runner : null;
+let scopeRunnerPromise: Promise<string | null> | undefined;
+async function probeScopeRunner(): Promise<string | null> {
+  const runner = process.platform === "linux" ? Bun.which("systemd-run") : null;
+  if (!runner) return null;
+  try {
+    const proc = Bun.spawn([runner, "--user", "--scope", "--quiet", "--", "/bin/true"], {
+      stdio: ["ignore", "ignore", "ignore"],
+    });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const code = await Promise.race([
+      proc.exited,
+      new Promise<number>((resolve) => {
+        timer = setTimeout(() => {
+          try {
+            proc.kill("SIGKILL");
+          } catch {
+            // Ignore if already exited.
+          }
+          resolve(-1);
+        }, 1500);
+        timer.unref();
+      }),
+    ]);
+    if (timer) clearTimeout(timer);
+    return code === 0 ? runner : null;
+  } catch {
+    return null;
   }
-  return scopeRunner ? [scopeRunner, ["--user", "--scope", "--quiet", "--", ...argv]] : [process.execPath, [SUPERVISOR, dir]];
+}
+
+async function supervisorCommand(dir: string): Promise<[string, string[]]> {
+  const argv = [process.execPath, SUPERVISOR, dir];
+  scopeRunnerPromise ??= probeScopeRunner();
+  const runner = await scopeRunnerPromise;
+  return runner ? [runner, ["--user", "--scope", "--quiet", "--", ...argv]] : [process.execPath, [SUPERVISOR, dir]];
 }
 
 async function signalTree(pid: number, signal: "SIGTERM" | "SIGKILL"): Promise<void> {
@@ -104,6 +181,7 @@ async function signalTree(pid: number, signal: "SIGTERM" | "SIGKILL"): Promise<v
 /** Start a detached supervisor and return once it has launched the requested command. */
 export async function startJob(dir: string, launch: Launch): Promise<void> {
   if (launch.argv.length === 0 || launch.argv[0] === "") throw new Error("launch.argv must contain a program");
+  jobMetaCache.delete(dir);
   const file = paths(dir);
   for (const marker of [file.pid, file.childPid, file.ready, file.exit, file.stdin, file.stdinEof, file.kill, file.timeout]) {
     removeIfExists(marker);
@@ -111,29 +189,40 @@ export async function startJob(dir: string, launch: Launch): Promise<void> {
   writeFileSync(file.out, "", "utf8");
   atomicWrite(file.launch, JSON.stringify(launch));
 
-  const [program, args] = supervisorCommand(dir);
-  const supervisor = spawn(program, args, {
-    cwd: dir,
-    detached: true,
-    windowsHide: true,
-    stdio: "ignore",
-  });
-  await new Promise<void>((resolve, reject) => {
-    supervisor.once("spawn", resolve);
-    supervisor.once("error", reject);
-  });
-  supervisor.unref();
+  const waiter = createDirWake(dir);
+  let supervisor: ReturnType<typeof spawn> | undefined;
+  try {
+    const [program, args] = await supervisorCommand(dir);
+    supervisor = spawn(program, args, {
+      cwd: dir,
+      detached: true,
+      windowsHide: true,
+      stdio: "ignore",
+    });
+    await new Promise<void>((resolve, reject) => {
+      supervisor!.once("spawn", resolve);
+      supervisor!.once("error", reject);
+    });
+    supervisor.once("exit", waiter.wake);
+    supervisor.unref();
 
-  const deadline = Date.now() + START_TIMEOUT_MS;
-  while (Date.now() < deadline) {
-    if (existsSync(file.ready)) return;
-    const exit = parseExit(file.exit);
-    if (exit) throw new Error(exit.error ?? "job supervisor exited before the command started");
-    if (supervisor.exitCode !== null || supervisor.signalCode !== null) {
+    const deadline = Date.now() + START_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+      waiter.clear();
       if (existsSync(file.ready)) return;
-      throw new Error("Job supervisor exited before launch.");
+      const exit = parseExit(file.exit);
+      if (exit) throw new Error(exit.error ?? "job supervisor exited before the command started");
+      if (supervisor.exitCode !== null || supervisor.signalCode !== null) {
+        if (existsSync(file.ready)) return;
+        throw new Error("Job supervisor exited before launch.");
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      await waiter.wait(Math.min(FALLBACK_POLL_MS, remaining));
     }
-    await waitFor(POLL_MS);
+  } finally {
+    supervisor?.off("exit", waiter.wake);
+    waiter.close();
   }
 
   const pid = readPid(file.pid);
@@ -148,24 +237,47 @@ export async function startJob(dir: string, launch: Launch): Promise<void> {
 /** Return the durable exit record, or detect and record a supervisor that disappeared. */
 export async function jobExit(dir: string): Promise<Exit | null> {
   const file = paths(dir);
-  const exit = parseExit(file.exit);
-  if (exit) return exit;
+  const exit = await parseExitAsync(file.exit);
+  if (exit) {
+    jobMetaCache.delete(dir);
+    return exit;
+  }
 
-  const pid = readPid(file.pid);
-  if (pid !== null && pidAlive(pid) &&
-      (!existsSync(file.identity) || readFileSync(file.identity, "utf8") === identity(pid))) return null;
+  let meta = jobMetaCache.get(dir);
+  if (!meta) {
+    const pid = await readPidAsync(file.pid);
+    if (pid !== null) {
+      let expectedIdentity: string | null = null;
+      try {
+        expectedIdentity = await readFile(file.identity, "utf8");
+      } catch {
+        expectedIdentity = null;
+      }
+      meta = { pid, expectedIdentity };
+      jobMetaCache.set(dir, meta);
+    }
+  }
+
+  if (meta !== undefined && pidAlive(meta.pid) &&
+      (meta.expectedIdentity === null || (await identityAsync(meta.pid)) === meta.expectedIdentity)) {
+    return null;
+  }
   // The exit record may have been renamed just after the first read.
-  const finished = parseExit(file.exit);
-  if (finished) return finished;
+  const finished = await parseExitAsync(file.exit);
+  if (finished) {
+    jobMetaCache.delete(dir);
+    return finished;
+  }
 
+  jobMetaCache.delete(dir);
   const lost: Exit = {
     code: null,
     finishedAt: Date.now(),
     error: "job supervisor exited without writing an exit status",
   };
-  if (existsSync(file.timeout)) lost.timedOut = true;
-  atomicWrite(file.exit, JSON.stringify(lost));
-  return parseExit(file.exit) ?? lost;
+  if (await existsAsync(file.timeout)) lost.timedOut = true;
+  await atomicWriteAsync(file.exit, JSON.stringify(lost));
+  return (await parseExitAsync(file.exit)) ?? lost;
 }
 
 /** Append stdin for the supervisor to deliver; EOF is durable and ordered after `data`. */
@@ -211,6 +323,7 @@ export async function killJob(dir: string, onRequested?: () => void): Promise<vo
 
   const finalExit = await waitForExit(dir, 500);
   if (finalExit) return;
+  jobMetaCache.delete(dir);
   const killed: Exit = {
     code: null,
     signal: "SIGKILL",

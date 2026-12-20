@@ -3,16 +3,20 @@ import {
   appendFileSync,
   closeSync,
   existsSync,
+  fstatSync,
   openSync,
   readSync,
   unlinkSync,
-  statSync,
+  watch,
+  writeSync,
+  type FSWatcher,
 } from "node:fs";
 import { join } from "node:path";
 import { atomicWrite, identity, paths } from "./job-files.js";
 import type { Exit, Launch } from "./types";
 
 const dir = process.argv[2];
+const FALLBACK_POLL_MS = 500;
 
 function signalTree(pid: number, signal: "SIGTERM" | "SIGKILL"): void {
   if (process.platform === "win32") {
@@ -54,6 +58,7 @@ async function main(): Promise<void> {
   const usePty = launch.pty;
   let terminal: Bun.Terminal | undefined;
   let outputFd: number | undefined;
+  let watcher: FSWatcher | undefined;
   let observedCode: number | null | undefined;
   let observedSignal: NodeJS.Signals | number | null = null;
   let childDone = false;
@@ -61,16 +66,15 @@ async function main(): Promise<void> {
   let stopping: Promise<void> | undefined;
 
   try {
+    outputFd = openSync(file.out, "a");
     if (usePty) {
       terminal = new Bun.Terminal({
         cols: launch.cols ?? 80,
         rows: launch.rows ?? 24,
         data(_terminal, data) {
-          appendFileSync(file.out, data);
+          if (outputFd !== undefined) writeSync(outputFd, data);
         },
       });
-    } else {
-      outputFd = openSync(file.out, "a");
     }
 
     const baseOptions = {
@@ -88,58 +92,40 @@ async function main(): Promise<void> {
       ? Bun.spawn(launch.argv, { ...baseOptions, terminal: terminal as Bun.Terminal })
       : Bun.spawn(launch.argv, {
           ...baseOptions,
-          stdio: [launch.stdin ? "pipe" : "ignore", outputFd as number, outputFd as number],
+          stdio: [launch.stdin ? "pipe" : "ignore", outputFd, outputFd],
         });
 
-    if (outputFd !== undefined) {
+    if (!usePty && outputFd !== undefined) {
       closeSync(outputFd);
       outputFd = undefined;
     }
     atomicWrite(file.childPid, `${child.pid}\n`);
     atomicWrite(file.ready, launch.stdin ? "interactive" : "closed");
 
-    const input = launch.stdin ? (child.stdin as Bun.FileSink | null) : null;
-    let inputOffset = 0;
-    let inputEnded = false;
-    const pumpInput = async (): Promise<void> => {
-      if (!launch.stdin) return;
-      while (!childDone && !inputEnded) {
-        const eof = existsSync(file.stdinEof);
-        let size = 0;
-        try {
-          size = statSync(file.stdin).size;
-        } catch {
-          // The plugin has not written input yet.
-        }
-
-        while (inputOffset < size && !childDone) {
-          const fd = openSync(file.stdin, "r");
-          try {
-            const buffer = Buffer.alloc(Math.min(64 * 1024, size - inputOffset));
-            const count = readSync(fd, buffer, 0, buffer.length, inputOffset);
-            if (count === 0) break;
-            inputOffset += count;
-            if (terminal) terminal.write(buffer.subarray(0, count));
-            else if (input) await input.write(buffer.subarray(0, count));
-          } finally {
-            closeSync(fd);
-          }
-        }
-
-        if (eof && inputOffset >= size) {
-          if (terminal) {
-            // A second EOT delivers EOF when the final input had no newline in canonical mode.
-            terminal.write("\u0004\u0004");
-          } else if (input) {
-            await input.end();
-          }
-          inputEnded = true;
-          break;
-        }
-        await Bun.sleep(25);
-      }
+    let inputDirty = false;
+    let notifyInput: (() => void) | undefined;
+    const wakeInput = () => {
+      inputDirty = true;
+      const fn = notifyInput;
+      notifyInput = undefined;
+      fn?.();
     };
-    const inputPump = pumpInput().catch(() => {});
+    const waitForInputWake = (ms: number): Promise<void> => {
+      if (inputDirty || childDone) {
+        inputDirty = false;
+        return Promise.resolve();
+      }
+      return new Promise<void>((resolve) => {
+        const finish = () => {
+          clearTimeout(timer);
+          if (notifyInput === finish) notifyInput = undefined;
+          inputDirty = false;
+          resolve();
+        };
+        notifyInput = finish;
+        const timer = setTimeout(finish, ms);
+      });
+    };
 
     const terminate = (timedOutRequest: boolean): Promise<void> => {
       if (timedOutRequest && !timedOut) {
@@ -156,17 +142,91 @@ async function main(): Promise<void> {
       return stopping;
     };
 
+    const onDirEvent = () => {
+      if (!childDone && existsSync(file.kill)) void terminate(false);
+      wakeInput();
+    };
+    try {
+      watcher = watch(dir, { persistent: false }, onDirEvent);
+      watcher.on("error", onDirEvent);
+    } catch {
+      // Fall back to periodic checks below.
+    }
+
+    const input = launch.stdin ? (child.stdin as Bun.FileSink | null) : null;
+    let inputOffset = 0;
+    let inputEnded = false;
+    const pumpInput = async (): Promise<void> => {
+      if (!launch.stdin) return;
+      const readBuf = Buffer.allocUnsafe(64 * 1024);
+      let stdinFd: number | undefined;
+      try {
+        while (!childDone && !inputEnded) {
+          inputDirty = false;
+          const eof = existsSync(file.stdinEof);
+          if (stdinFd === undefined) {
+            try {
+              stdinFd = openSync(file.stdin, "r");
+            } catch {
+              // The plugin has not written input yet.
+            }
+          }
+          let size = 0;
+          if (stdinFd !== undefined) {
+            try {
+              size = fstatSync(stdinFd).size;
+            } catch {
+              size = 0;
+            }
+          }
+
+          while (stdinFd !== undefined && inputOffset < size && !childDone) {
+            const toRead = Math.min(readBuf.length, size - inputOffset);
+            const count = readSync(stdinFd, readBuf, 0, toRead, inputOffset);
+            if (count === 0) break;
+            inputOffset += count;
+            if (terminal) terminal.write(readBuf.subarray(0, count));
+            else if (input) await input.write(readBuf.subarray(0, count));
+          }
+
+          if (eof && inputOffset >= size) {
+            if (terminal) {
+              // A second EOT delivers EOF when the final input had no newline in canonical mode.
+              terminal.write("\u0004\u0004");
+            } else if (input) {
+              await input.end();
+            }
+            inputEnded = true;
+            break;
+          }
+          if (childDone) break;
+          await waitForInputWake(FALLBACK_POLL_MS);
+        }
+      } finally {
+        if (stdinFd !== undefined) closeSync(stdinFd);
+      }
+    };
+    const inputPump = pumpInput().catch(() => {});
+
+    if (!childDone && existsSync(file.kill)) void terminate(false);
     const controlPoll = setInterval(() => {
       if (!childDone && existsSync(file.kill)) void terminate(false);
-    }, 25);
+    }, FALLBACK_POLL_MS);
     const timeout = launch.timeoutMs > 0
       ? setTimeout(() => void terminate(true), launch.timeoutMs)
       : undefined;
 
     const code = await child.exited;
     childDone = true;
+    wakeInput();
     clearInterval(controlPoll);
     if (timeout) clearTimeout(timeout);
+    try {
+      watcher?.close();
+    } catch {
+      // Ignore close errors.
+    }
+    watcher = undefined;
     if (stopping) await stopping;
     await inputPump;
     if (launch.stdin && existsSync(file.stdin)) unlinkSync(file.stdin);
@@ -180,8 +240,13 @@ async function main(): Promise<void> {
     if (timedOut) exit.timedOut = true;
     atomicWrite(file.exit, JSON.stringify(exit));
   } finally {
-    if (outputFd !== undefined) closeSync(outputFd);
+    try {
+      watcher?.close();
+    } catch {
+      // Ignore close errors.
+    }
     terminal?.close();
+    if (outputFd !== undefined) closeSync(outputFd);
   }
 }
 
