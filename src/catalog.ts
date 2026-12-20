@@ -61,16 +61,24 @@ export const catalog = new Map(Object.entries(definitions).map(([name, definitio
   return [name, { spec, validate }] as const;
 }));
 
+function cloneSpec(spec: ToolSpec, config?: ShellConfig): ToolSpec {
+  const copy = structuredClone(spec);
+  if (spec.name === "shell" && config) {
+    const targets = Object.keys(config.targets);
+    copy.description += ` Targets: ${targets.join(", ")}. Default: ${config.defaultTarget}. Yields after ${config.yieldMs} ms by default.`;
+    if (!config.notifyOnCompletion) copy.description += " Completion notifications are off. Poll yielded jobs for results.";
+    const properties = copy.inputSchema.properties as Record<string, unknown>;
+    properties.target = { type: "string", enum: targets, default: config.defaultTarget };
+  }
+  return copy;
+}
+
 export function specs(config: ShellConfig): ToolSpec[] {
-  return [...catalog.values()].map(({ spec }) => {
-    const copy = structuredClone(spec);
-    if (spec.name === "shell") {
-      const targets = Object.keys(config.targets);
-      copy.description += ` Targets: ${targets.join(", ")}. Default: ${config.defaultTarget}. Yields after ${config.yieldMs} ms by default.`;
-      if (!config.notifyOnCompletion) copy.description += " Completion notifications are off. Poll yielded jobs for results.";
-      const properties = copy.inputSchema.properties as Record<string, unknown>;
-      properties.target = { type: "string", enum: targets, default: config.defaultTarget };
-    }
-    return copy;
-  });
+  return [...catalog.values()].map(({ spec }) => cloneSpec(spec, spec.name === "shell" ? config : undefined));
+}
+
+export function specFor(name: string, getConfig: () => ShellConfig): ToolSpec | null {
+  const entry = catalog.get(name);
+  if (!entry) return null;
+  return cloneSpec(entry.spec, name === "shell" ? getConfig() : undefined);
 }

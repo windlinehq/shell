@@ -137,6 +137,9 @@ export async function resolveEnvironment(
 ): Promise<Record<string, string>> {
   if (!validEnv(configured)) throw new Error("Invalid Shell environment config.");
   const result: Record<string, string> = {};
+  const secretRequests: Array<{ name: string; provider: string; id: string }> = [];
+  let providers: string[] | undefined;
+
   for (const [name, value] of Object.entries(configured)) {
     if (!value.startsWith("secret:")) {
       result[name] = value;
@@ -144,26 +147,35 @@ export async function resolveEnvironment(
     }
     const reference = parseSecretReference(value);
     if (!reference) throw new Error("A configured local environment secret could not be read.");
-    let providers: string[];
-    try {
-      providers = context.scopes.providers("secret@1");
-    } catch {
-      throw new Error("A configured local environment secret could not be read.");
+    if (providers === undefined) {
+      try {
+        providers = context.scopes.providers("secret@1");
+      } catch {
+        throw new Error("A configured local environment secret could not be read.");
+      }
     }
     const provider = reference.provider ?? (providers.length === 1 ? providers[0] : undefined);
     if (!provider || !providers.includes(provider)) {
       throw new Error("A configured local environment secret could not be read.");
     }
-    try {
-      const secret = await context.scopes.call("secret@1", provider, "get", { id: reference.id }) as { value?: unknown };
-      if (typeof secret?.value !== "string" || secret.value.length > 4096 || secret.value.includes("\0")) {
-        throw new Error("Invalid secret value.");
-      }
-      result[name] = secret.value;
-    } catch {
-      throw new Error("A configured local environment secret could not be read.");
-    }
+    secretRequests.push({ name, provider, id: reference.id });
   }
+
+  if (secretRequests.length > 0) {
+    const resolved = await Promise.all(secretRequests.map(async ({ name, provider, id }) => {
+      try {
+        const secret = await context.scopes.call("secret@1", provider, "get", { id }) as { value?: unknown };
+        if (typeof secret?.value !== "string" || secret.value.length > 4096 || secret.value.includes("\0")) {
+          throw new Error("Invalid secret value.");
+        }
+        return [name, secret.value] as const;
+      } catch {
+        throw new Error("A configured local environment secret could not be read.");
+      }
+    }));
+    for (const [name, value] of resolved) result[name] = value;
+  }
+
   if (Buffer.byteLength(JSON.stringify(result)) > MAX_ENV_BYTES) {
     throw new Error("A configured local environment secret could not be read.");
   }

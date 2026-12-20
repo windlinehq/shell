@@ -3,10 +3,12 @@ import { join } from "node:path";
 import type {
   PluginContext, ToolInvocationRequest, ToolResult, ToolRunRecord, ToolsScopeProvider,
 } from "@windline/sdk";
-import { catalog, specs, type ToolName } from "./catalog.js";
+import { catalog, specFor, specs, type ToolName } from "./catalog.js";
 import { identity } from "./job-files.js";
 import { Jobs, invalid } from "./jobs.js";
 import type { ShellConfig } from "./types.js";
+
+const SELF_IDENTITY = identity(process.pid) ?? null;
 
 function failure(errorCode: NonNullable<ToolResult["errorCode"]>, message: string, cancelled = false): ToolResult {
   return { isError: true, errorCode, ...(cancelled ? { cancelled } : {}), content: [{ type: "text", text: message }] };
@@ -22,12 +24,18 @@ export class ShellProvider {
   constructor(private readonly context: PluginContext, private readonly config: () => ShellConfig) {
     this.db = new Database(join(context.dataDir, "shell.sqlite"), { create: true });
     this.db.exec(`
+      PRAGMA journal_mode=WAL;
+      PRAGMA synchronous=NORMAL;
       PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS calls(
         id TEXT PRIMARY KEY, caller TEXT NOT NULL, record TEXT NOT NULL, finished INTEGER,
         host_pid INTEGER NOT NULL, host_identity TEXT
       );
       CREATE INDEX IF NOT EXISTS by_caller ON calls(caller);
+      CREATE INDEX IF NOT EXISTS calls_finished ON calls(finished);
+      CREATE INDEX IF NOT EXISTS calls_session ON calls(json_extract(record,'$.sessionId'));
+      CREATE INDEX IF NOT EXISTS calls_run ON calls(json_extract(record,'$.runId'));
+      CREATE INDEX IF NOT EXISTS calls_status ON calls(json_extract(record,'$.status'));
     `);
     // More than one Core process may share this home. Recover only calls whose
     // host is gone. A yielded call is already complete and its job is independent.
@@ -92,7 +100,7 @@ export class ShellProvider {
       input: { ...input, ...(input.env && { env: "[redacted]" }), ...(input.data && { data: "[redacted]" }) },
     };
     const inserted = this.db.query("INSERT OR IGNORE INTO calls(id,caller,record,host_pid,host_identity) VALUES(?,?,?,?,?)")
-      .run(callId, caller, JSON.stringify(record), process.pid, identity(process.pid) ?? null);
+      .run(callId, caller, JSON.stringify(record), process.pid, SELF_IDENTITY);
     if (!inserted.changes) return invalid("Call ID already used. Choose a new call ID.");
     const controller = new AbortController();
     const done = Promise.withResolvers<void>();
@@ -131,7 +139,7 @@ export class ShellProvider {
       (!filter?.prefix || spec.name.startsWith(filter.prefix)) &&
       (!filter?.names || filter.names.includes(spec.name)) &&
       (!filter?.tags || filter.tags.every(tag => spec.tags?.includes(tag)))),
-    getTool: (_call, name) => specs(this.config()).find(spec => spec.name === name) ?? null,
+    getTool: (_call, name) => specFor(name, this.config),
     invokeTool: (call, request) => this.invoke(call.caller, request),
     cancelToolRun: (call, id) => {
       const active = this.active.get(id);
