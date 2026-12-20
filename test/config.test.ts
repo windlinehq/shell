@@ -66,6 +66,11 @@ test("keeps privileged target and secret environment properties outside client-e
   expect(manifest.config.properties.targets?.["x-windline"]?.editable).toBeUndefined();
   expect(manifest.config.properties.env?.["x-windline"]?.editable).toBeUndefined();
   expect(manifest.config.properties.defaultTarget?.["x-windline"]?.options).toBe("targets");
+  expect(manifest.config.properties.yieldMs?.["x-windline"]?.contextual).toBe(true);
+  expect(manifest.config.properties.notifyOnCompletion?.["x-windline"]?.contextual).toBe(true);
+  for (const key of ["defaultTarget", "targets", "env", "timeoutMs", "maxOutputBytes", "logRetentionDays", "pty"]) {
+    expect(manifest.config.properties[key]?.["x-windline"]?.contextual).toBeUndefined();
+  }
   expect(plugin.eventSchemas?.["tools@1:ToolJobFinished"]).toMatchObject({
     required: ["jobId", "status", "exitCode"],
   });

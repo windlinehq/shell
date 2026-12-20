@@ -77,7 +77,7 @@ host = "private-builder.internal"
     const user = core.permissions.createUser("tester");
     core.permissions.attachPrincipal("plugin:test-model", user.id);
     core.permissions.attachPrincipal("plugin:windline-agent", user.id);
-    for (const node of ["agent.*", "inference.run", "config.plugins.windline-shell.read", "config.plugins.windline-shell.write"])
+    for (const node of ["agent.*", "inference.run", "config.plugins.windline-shell.read", "config.plugins.windline-shell.write", "config.plugins.windline-shell.override"])
       core.permissions.grantUserPermission(user.id, node);
     const { token } = core.tokens.mint({ userId: user.id });
     const config = await context.config.describe(token, "windline-shell");
@@ -92,6 +92,32 @@ host = "private-builder.internal"
     expect(JSON.stringify(config)).not.toContain("private-builder.internal");
     const updatedConfig = await context.config.patch(token, "windline-shell", config.revision, { yieldMs: 4_321 });
     expect(updatedConfig.values.yieldMs).toBe(4_321);
+
+    const muted = await context.config.createContext({ id: "shell-muted" });
+    await muted.patch("windline-shell", { yieldMs: 0, notifyOnCompletion: false });
+    const quick = await context.config.createContext({ id: "shell-quick" });
+    await quick.patch("windline-shell", { yieldMs: 1000, notifyOnCompletion: true });
+    const notifying = await context.config.createContext({ id: "shell-notifying" });
+    await notifying.patch("windline-shell", { yieldMs: 0, notifyOnCompletion: true });
+    const shellCall = (callId: string) => context.scopes.call("tools@1", "windline-shell", "invokeTool", {
+      name: "shell", callId, input: {
+        command: process.platform === "win32" ? "Start-Sleep -Milliseconds 150; Write-Output scoped" : "sleep 0.15; echo scoped",
+      },
+    }) as Promise<ToolResult & { backgroundJobId?: string; jobId?: string }>;
+    const [mutedResult, quickResult] = await Promise.all([
+      context.config.run([muted], () => shellCall("context-muted")),
+      context.config.run([quick], () => shellCall("context-quick")),
+    ]);
+    expect(mutedResult.jobId).toBeTruthy();
+    expect(mutedResult.backgroundJobId).toBeUndefined();
+    expect(quickResult.isError).not.toBe(true);
+    expect(quickResult.jobId).toBeUndefined();
+    expect(quickResult.backgroundJobId).toBeUndefined();
+    const notifyingResult = await context.config.run([notifying], () => shellCall("context-notifying"));
+    expect(notifyingResult.backgroundJobId).toBeTruthy();
+    expect(notifyingResult.jobId).toBeUndefined();
+    expect((await context.config.describe(token, "windline-shell")).values.yieldMs).toBe(4_321);
+
     const liveTools = await context.scopes.call("tools@1", "windline-shell", "listTools") as { name: string; description: string }[];
     expect(liveTools.find(tool => tool.name === "shell")?.description).toContain("Yields after 4321 ms by default.");
     const { delegation } = core.tokens.signDelegation({ token, plugin: "windline-agent" });

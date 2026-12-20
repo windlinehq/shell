@@ -95,7 +95,7 @@
         "title": "Notify Agent on completion",
         "description": "For new commands that yield, interrupt the session or start a turn when the job completes. Turn off to poll jobs manually.",
         "default": true,
-        "x-windline": { "editable": true, "live": true, "group": "Execution" }
+        "x-windline": { "editable": true, "live": true, "contextual": true, "group": "Execution" }
       },
       "yieldMs": {
         "type": "integer",
@@ -104,7 +104,7 @@
         "default": 15000,
         "minimum": 0,
         "maximum": 600000,
-        "x-windline": { "editable": true, "live": true, "control": "duration", "unit": "ms", "group": "Execution" }
+        "x-windline": { "editable": true, "live": true, "contextual": true, "control": "duration", "unit": "ms", "group": "Execution" }
       },
       "timeoutMs": {
         "type": "integer",

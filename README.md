@@ -60,6 +60,8 @@ Set local environment defaults in the `[windline-shell.env]` section of `config.
 
 Runtime defaults such as yield time, timeout, output limit, pseudo-terminal use and completion notifications are available through Core's plugin config API. They apply to future calls after Save. The required config permissions are `config.plugins.windline-shell.read` and `config.plugins.windline-shell.write`. Treat write access as permission to change command execution behavior. Any local command can read configured environment values and print them into logs or transcripts.
 
+`yieldMs` and `notifyOnCompletion` also support scoped config contexts through `context.config.run(...)`. Their values apply to new tool calls inside that run and do not change `config.toml`.
+
 ## Model tools
 
 | Tool | Input |
