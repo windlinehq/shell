@@ -5,7 +5,7 @@
     "": {
       "name": "@windline/shell",
       "dependencies": {
-        "@windline/sdk": "0.5.1",
+        "@windline/sdk": "0.6.0",
         "ajv": "8.20.0",
       },
       "devDependencies": {
@@ -22,7 +22,7 @@
 
     "@windline/core": ["@windline/core@link:../core", { "bin": { "windline": "./bin/windline.ts" } }],
 
-    "@windline/sdk": ["@windline/sdk@0.5.1", "", {}, "sha512-yTMGW1adE8+M0BpdbhfdgFt+f+a+wKA+u4dj1XQxNaK1C3YpCN3hdmPe+YoXnymiY+3KL3ZLsWAlWhD13yJxrQ=="],
+    "@windline/sdk": ["@windline/sdk@0.6.0", "", {}, "sha512-RHgTcPUkyQ+TxzBs9ifhisfW/U5yO0HyDYrg7i1Bjy9nPVeumgzjNGGbWHxbcvE+3TndYGbzw46O03gtPzPElA=="],
 
     "ajv": ["ajv@8.20.0", "", { "dependencies": { "fast-deep-equal": "^3.1.3", "fast-uri": "^3.0.1", "json-schema-traverse": "^1.0.0", "require-from-string": "^2.0.2" } }, "sha512-Thbli+OlOj+iMPYFBVBfJ3OmCAnaSyNn4M1vz9T6Gka5Jt9ba/HIR56joy65tY6kx/FCF5VXNB819Y7/GUrBGA=="],
 
