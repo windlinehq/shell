@@ -176,3 +176,14 @@ test("a supervisor keeps running after its launcher exits", async () => {
   expect((await waitForExit(dir)).code).toBe(0);
   expect(readFileSync(join(dir, "out.log"), "utf8").trim()).toBe("survived");
 });
+
+test("captures PowerShell stdout and stderr through the Windows supervisor", async () => {
+  if (process.platform !== "win32") return;
+  const dir = makeDir();
+  await startJob(dir, launch(["pwsh", "-NoProfile", "-Command",
+    "[Console]::Out.WriteLine('out-marker'); [Console]::Error.WriteLine('err-marker'); exit 7"]));
+  expect((await waitForExit(dir)).code).toBe(7);
+  const log = readFileSync(join(dir, "out.log"), "utf8");
+  expect(log).toContain("out-marker");
+  expect(log).toContain("err-marker");
+});
