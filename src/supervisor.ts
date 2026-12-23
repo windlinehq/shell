@@ -80,7 +80,8 @@ async function main(): Promise<void> {
     const baseOptions = {
       cwd: launch.cwd,
       env: { ...process.env, ...launch.env },
-      detached: true,
+      // The supervisor is already detached. A second detach on Windows loses output and exit status.
+      detached: process.platform !== "win32",
       windowsHide: true,
       onExit(_process: Bun.Subprocess, code: number | null, signal: NodeJS.Signals | number | null) {
         observedCode = code;
