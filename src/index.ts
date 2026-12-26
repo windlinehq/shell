@@ -1,9 +1,10 @@
 import { TOOLS_EDITABLE_FIELDS } from "@windline/sdk";
 import type { PluginDefinition, ToolsScopeProvider } from "@windline/sdk";
+import { run } from "./cli.js";
 import { readShellConfig, shellConfigExtension } from "./config.js";
 import { ShellProvider } from "./provider.js";
 
-let state: { shell: ShellProvider; unsubscribeConfig: () => void } | undefined;
+let state: { shell: () => ShellProvider; close: () => Promise<void> } | undefined;
 
 // Core binds method descriptors before init, so resolve the live provider on each call.
 function bind<T extends object>(keys: readonly (keyof T & string)[], select: (ready: NonNullable<typeof state>) => T) {
@@ -15,9 +16,10 @@ function bind<T extends object>(keys: readonly (keyof T & string)[], select: (re
 }
 
 export default {
+  run,
   config: shellConfigExtension,
   scopes: {
-    "tools@1": bind<ToolsScopeProvider>(["listTools", "getTool", "invokeTool", "cancelToolRun", "getToolRun", "listToolRuns"], s => s.shell.scope),
+    "tools@1": bind<ToolsScopeProvider>(["listTools", "getTool", "invokeTool", "cancelToolRun", "getToolRun", "listToolRuns"], s => s.shell().scope),
   },
   editableFields: { ...TOOLS_EDITABLE_FIELDS, "tools@1:ToolJobFinished": [] },
   eventSchemas: {
@@ -31,7 +33,10 @@ export default {
     },
   },
   async init(context) {
-    const shell = new ShellProvider(context, () => readShellConfig(context.config.get()));
+    let provider: ShellProvider | undefined;
+    const shell = () => provider ??= new ShellProvider(context, () => readShellConfig(context.config.get()));
+    // Config-only CLI runs do not need to open the jobs database or reconcile jobs.
+    if (!context.cliInvocation) shell();
     const unsubscribeConfig = context.config.onChange(async (next, previous) => {
       const before = readShellConfig(previous);
       const after = readShellConfig(next);
@@ -44,12 +49,17 @@ export default {
         provider: context.name, reason: "updated", added: [], removed: [],
       }, undefined, { editableFields: [] }).catch(() => undefined);
     });
-    state = { shell, unsubscribeConfig };
+    state = {
+      shell,
+      async close() {
+        unsubscribeConfig();
+        await provider?.close();
+      },
+    };
   },
   async unload() {
     const active = state;
     state = undefined;
-    active?.unsubscribeConfig();
-    await active?.shell.close();
+    await active?.close();
   },
 } satisfies PluginDefinition;

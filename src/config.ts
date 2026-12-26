@@ -18,6 +18,7 @@ export const MAX_TARGETS = 32;
 export const MAX_ENV_NAMES = 64;
 export const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 export const MAX_LOG_RETENTION_DAYS = 3_650;
+export const MAX_YIELD_MS = 600_000;
 export const MAX_TIMEOUT_MS = 2_147_483_647;
 
 const MAX_TARGETS_BYTES = 65_536;
@@ -92,7 +93,7 @@ export function readShellConfig(values: ConfigRecord): ShellConfig {
     notifyOnCompletion: requiredValue(values.notifyOnCompletion, DEFAULT_CONFIG.notifyOnCompletion,
       (value): value is boolean => typeof value === "boolean", "Invalid Shell notifyOnCompletion config."),
     yieldMs: requiredValue(values.yieldMs, DEFAULT_CONFIG.yieldMs,
-      (value): value is number => int(value, 0, 600_000), "Invalid Shell yieldMs config."),
+      (value): value is number => int(value, 0, MAX_YIELD_MS), "Invalid Shell yieldMs config."),
     timeoutMs: requiredValue(values.timeoutMs, DEFAULT_CONFIG.timeoutMs,
       (value): value is number => int(value, 0, MAX_TIMEOUT_MS), "Invalid Shell timeoutMs config."),
     maxOutputBytes: requiredValue(values.maxOutputBytes, DEFAULT_CONFIG.maxOutputBytes,

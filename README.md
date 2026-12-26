@@ -15,6 +15,12 @@ Use a Windline Agent build with background completion support for automatic wake
 
 **Install only in a trusted environment.** The plugin adds no command permission nodes. Agent's normal tool approvals still apply. A plugin with direct access to the tools scope can execute commands under the configured account. Local commands inherit the host process environment. A working directory does not constrain filesystem or network access. Shell commands, input and output may be retained in transcripts or logs. Avoid passing secrets in command text or tool arguments.
 
+## Guided setup
+
+Run `windline plugin shell setup` in a terminal, or choose **setup** from `windline plugin shell`. Choose a configured target by name, set how long a call waits before returning a background job ID, and decide whether completion wakes the Agent session. Review the preview and confirm to save. Use `windline plugin shell setup --help` for usage.
+
+Core applies these defaults to future calls. Run `windline config validate` to check the saved file. Agent and tool-call overrides still take precedence where supported.
+
 ## Execution targets
 
 The default configuration has one target named `local`. A configured target map replaces that list. Include only the targets that should be available to the model. An unknown default target fails startup. If omitted, the default is `local` when present, then the alphabetically first target.
